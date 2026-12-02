@@ -125,6 +125,44 @@ fn the_diagnosis_follows_the_connection() {
 }
 
 #[test]
+fn small_messages_go_both_ways_on_both_lanes() {
+    use transport::Lane;
+    let mut host = host();
+    let (viewer, peer) = connect(&mut host);
+    let mut pair = Pair { host, viewer };
+    wait_connected(&mut pair);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(pair.viewer.has_lane(Lane::Live)
+        && pair.viewer.has_lane(Lane::Reliable)
+        && pair.host.has_lane(peer, Lane::Live)
+        && pair.host.has_lane(peer, Lane::Reliable))
+    {
+        assert!(Instant::now() < deadline, "lanes did not open");
+        step(&mut pair.host, &mut pair.viewer);
+    }
+    assert!(pair.viewer.send_message(Lane::Live, b"pointer"));
+    assert!(
+        pair.host
+            .send_message(peer, Lane::Reliable, &[7; 16 * 1024])
+    );
+    let (mut at_host, mut at_viewer) = (None, None);
+    while at_host.is_none() || at_viewer.is_none() {
+        assert!(Instant::now() < deadline, "messages did not arrive");
+        step(&mut pair.host, &mut pair.viewer);
+        at_host = at_host.or(pair.host.next_message());
+        at_viewer = at_viewer.or(pair.viewer.next_message());
+    }
+    assert_eq!(at_host, Some((peer, Lane::Live, b"pointer".to_vec())));
+    assert_eq!(at_viewer, Some((Lane::Reliable, vec![7; 16 * 1024])));
+    // Too large for a lane.
+    assert!(
+        !pair
+            .viewer
+            .send_message(Lane::Reliable, &vec![0; 65 * 1024])
+    );
+}
+
+#[test]
 fn keyframe_request_reaches_the_host() {
     let mut host = host();
     let (viewer, peer) = connect(&mut host);
