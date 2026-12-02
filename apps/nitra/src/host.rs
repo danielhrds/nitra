@@ -758,6 +758,7 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
     // The viewers' cursors leave this screen (viewers drop theirs as the
     // connection ends).
     drop(cursors);
+    tell_the_end(&mut session);
 
     // Shutdown: tell the viewers, stop accepting, stop encoding.
     for (_, mut viewer) in channels.lock().unwrap().drain() {
@@ -898,6 +899,36 @@ fn follow_cursors(
     while let Ok((peer, message)) = links.outbox.try_recv() {
         session.send_message(peer, message.lane(), &message.encode());
     }
+}
+
+/// How long the end message gets to reach the viewers (and be resent once
+/// if lost) before the connections close.
+const END_FLUSH: Duration = Duration::from_millis(200);
+
+/// Tells every viewer whose lanes are open that the share ended on purpose
+/// ([`crate::cursor::Message::End`]), so it stops at once rather than after
+/// the room's grace. Viewers without lanes (older apps) wait out the grace.
+fn tell_the_end(session: &mut HostSession) {
+    let end = crate::cursor::Message::End;
+    let mut told = 0;
+    for peer in session.peer_stats() {
+        if session.send_message(peer.id, end.lane(), &end.encode()) {
+            told += 1;
+        }
+    }
+    if told == 0 {
+        return;
+    }
+    let until = Instant::now() + END_FLUSH;
+    while Instant::now() < until {
+        if session.poll(until).is_err() {
+            break;
+        }
+        // Nothing more is handled: emptied so the poll keeps waiting.
+        while session.next_event().is_some() {}
+        while session.next_message().is_some() {}
+    }
+    tracing::info!(viewers = told, "told the viewers the share ended");
 }
 
 /// A capture of a source, and what goes with it.
@@ -1633,6 +1664,54 @@ impl ShareMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over 127.0.0.1: a viewer hears the end at once, while its session
+    /// runs on its own thread as in the app.
+    #[test]
+    fn viewers_hear_the_end_of_the_share() {
+        use transport::{Lane, ViewerSession};
+        let local = "127.0.0.1:0".parse().unwrap();
+        let mut host = HostSession::bind(
+            local,
+            HostConfig {
+                start_bitrate_bps: 4_000_000,
+                max_bitrate_bps: 8_000_000,
+            },
+        )
+        .unwrap();
+        let (mut viewer, offer) = ViewerSession::offer(local).unwrap();
+        let (peer, answer) = host.accept(&offer).unwrap();
+        viewer.accept_answer(&answer).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let step = Duration::from_millis(1);
+        while !(viewer.has_lane(Lane::Reliable) && host.has_lane(peer, Lane::Reliable)) {
+            assert!(Instant::now() < deadline, "lanes did not open");
+            host.poll(Instant::now() + step).unwrap();
+            viewer.poll(Instant::now() + step).unwrap();
+            while host.next_event().is_some() {}
+            while viewer.next_event().is_some() {}
+        }
+        let listening = std::thread::spawn(move || {
+            while Instant::now() < deadline {
+                viewer.poll(Instant::now() + step).unwrap();
+                while viewer.next_event().is_some() {}
+                while let Some((lane, data)) = viewer.next_message() {
+                    let message = crate::cursor::Message::decode(&data);
+                    if message == Some(crate::cursor::Message::End) {
+                        return Some((lane, Instant::now()));
+                    }
+                }
+            }
+            None
+        });
+        let sent = Instant::now();
+        tell_the_end(&mut host);
+        let flushed = sent.elapsed();
+        let (lane, heard) = listening.join().unwrap().expect("the end never arrived");
+        assert_eq!(lane, Lane::Reliable);
+        assert!(heard.duration_since(sent) < END_FLUSH, "heard late");
+        assert!(flushed >= END_FLUSH && flushed < END_FLUSH * 3);
+    }
 
     #[test]
     fn cameras_are_scaled_down_to_720p_keeping_their_shape() {

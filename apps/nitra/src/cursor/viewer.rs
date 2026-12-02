@@ -169,7 +169,9 @@ impl Hub {
                     overlay.add_image(image);
                 }
             }
-            Message::Pointer(_) | Message::Gone => {}
+            // Not for a viewer, or not about cursors (the network loop
+            // reads the end itself).
+            Message::Pointer(_) | Message::Gone | Message::End => {}
         }
     }
 

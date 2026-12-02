@@ -21,7 +21,13 @@
 //!                    NAME     11, slot u8, UTF-8 name                reliable
 //!                    IMAGE    12, id u32, hot x u16, hot y u16,
 //!                             width u16, height u16, BGRA premultiplied reliable
+//!                    END      20                                     reliable
 //! ```
+//!
+//! END is not about cursors: it tells a viewer that the share ended on
+//! purpose, so it stops at once instead of waiting out the room's grace
+//! (`room::STOP_GRACE`). It shares the lanes and the kind byte with the
+//! cursor messages; an older viewer ignores it as unknown.
 //!
 //! Slot 0 is the sharer; viewers get 1..=255. Image 0 is the plain arrow
 //! (drawn in the slot's color).
@@ -164,10 +170,20 @@ pub struct Image {
 pub enum Message {
     Pointer(Point),
     Gone,
-    Cursors { seq: u32, cursors: Vec<Shown> },
-    Settings { viewers: bool },
-    Name { slot: u8, name: String },
+    Cursors {
+        seq: u32,
+        cursors: Vec<Shown>,
+    },
+    Settings {
+        viewers: bool,
+    },
+    Name {
+        slot: u8,
+        name: String,
+    },
     Image(Image),
+    /// The share ended on purpose (see the module docs).
+    End,
 }
 
 const POINTER: u8 = 1;
@@ -176,6 +192,7 @@ const CURSORS: u8 = 3;
 const SETTINGS: u8 = 10;
 const NAME: u8 = 11;
 const IMAGE: u8 = 12;
+const END: u8 = 20;
 
 impl Message {
     /// Which lane it travels on.
@@ -222,6 +239,7 @@ impl Message {
                 }
                 out.extend_from_slice(&image.pixels);
             }
+            Message::End => out.push(END),
         }
         out
     }
@@ -233,6 +251,7 @@ impl Message {
         let message = match kind {
             POINTER => Message::Pointer(r.point()?),
             GONE => Message::Gone,
+            END => Message::End,
             CURSORS => {
                 let seq = r.u32()?;
                 let n = r.u8()?;
@@ -439,7 +458,9 @@ mod tests {
                 height: 3,
                 pixels: vec![5; 24],
             }),
+            Message::End,
         ];
+        assert_eq!(Message::End.lane(), transport::Lane::Reliable);
         for message in messages {
             assert_eq!(Message::decode(&message.encode()), Some(message.clone()));
         }

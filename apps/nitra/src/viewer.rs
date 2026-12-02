@@ -1222,6 +1222,12 @@ fn network(
             let Some(message) = crate::cursor::Message::decode(&data) else {
                 continue;
             };
+            if message == crate::cursor::Message::End {
+                // On purpose: no need to wait out the room's grace.
+                tracing::info!("the host ended the share");
+                host_gone.store(true, Ordering::Relaxed);
+                continue;
+            }
             if cursors.is_none() {
                 cursors =
                     ViewerCursors::start(Arc::clone(view), cursor_out.clone(), session.waker())
