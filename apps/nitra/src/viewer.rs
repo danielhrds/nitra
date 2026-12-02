@@ -1248,6 +1248,10 @@ fn network(
         }
     }
     *counters.impairment.lock().unwrap() = session.impairment_stats();
+    if !counters.connected.load(Ordering::Relaxed) {
+        // Counts and kinds only: no address goes to the log.
+        tracing::info!(diagnosis = %session.diagnosis(), "never connected");
+    }
     session.close();
 }
 

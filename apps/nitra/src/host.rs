@@ -1060,6 +1060,10 @@ fn log_peer(session: &HostSession, peer: PeerId, what: &str) {
         route = ?s.link.route,
         "{what}"
     );
+    if !s.connected {
+        // Counts and kinds only: no address goes to the log.
+        tracing::info!(peer = peer.0, diagnosis = %s.diagnosis, "not connected");
+    }
 }
 
 /// Media time of `at` since `origin` in `clock_hz` units (0 before it).
