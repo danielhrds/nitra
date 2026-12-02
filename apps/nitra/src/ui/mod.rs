@@ -585,14 +585,9 @@ impl App {
                 settings.own_preview = !settings.own_preview;
                 self.save_settings(settings);
             }
-            Action::CycleOwnCursor => {
-                use crate::cursor::OwnCursor;
+            Action::SetOwnCursor(own) => {
                 let mut settings = self.settings.get().clone();
-                settings.own_cursor = match settings.own_cursor {
-                    OwnCursor::Hidden => OwnCursor::Light,
-                    OwnCursor::Light => OwnCursor::Image,
-                    OwnCursor::Image => OwnCursor::Hidden,
-                };
+                settings.own_cursor = own;
                 for sharing in &self.shares {
                     sharing.set_own_cursor(settings.own_cursor);
                 }

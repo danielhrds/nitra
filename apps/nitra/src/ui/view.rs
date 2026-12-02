@@ -272,8 +272,8 @@ pub enum Action {
     ToggleSharePanel,
     /// Show or hide the live picture of your own share (saved).
     ToggleOwnPreview,
-    /// Your own cursor: hidden, light, in the picture, in turn (saved).
-    CycleOwnCursor,
+    /// How friends see your own cursor (saved; applies to a share at once).
+    SetOwnCursor(OwnCursor),
     /// Viewers' cursors on or off in your screen share (not saved).
     ToggleViewerCursors,
     OpenSettings,
@@ -314,6 +314,8 @@ enum Dialog {
     PickCamera {
         room: Option<String>,
     },
+    /// How friends see your own cursor.
+    OwnCursor,
     /// Sharing on a GPU nitra was not tested on: go ahead?
     ConfirmUntestedGpu {
         room: String,
@@ -2920,29 +2922,29 @@ fn screen_strip(
             let (tip, color) = match model.settings.own_cursor {
                 OwnCursor::Hidden => (
                     tr(
-                        "Seu cursor: escondido. Clique para mostrar (leve)",
-                        "Your cursor: hidden. Click to show it (light)",
+                        "Seu cursor para quem assiste: escondido. Clique para escolher",
+                        "Your cursor for viewers: hidden. Click to choose",
                     ),
                     MUTED,
                 ),
                 OwnCursor::Light => (
                     tr(
-                        "Seu cursor: leve (enviado à parte, quase sem custo). Clique para pô-lo na imagem",
-                        "Your cursor: light (sent apart, almost free). Click to put it in the picture",
+                        "Seu cursor para quem assiste: leve. Clique para escolher",
+                        "Your cursor for viewers: light. Click to choose",
                     ),
                     TEXT,
                 ),
                 OwnCursor::Image => (
                     tr(
-                        "Seu cursor: na imagem (exato, cada movimento gera um quadro). Clique para escondê-lo",
-                        "Your cursor: in the picture (exact; each movement makes a frame). Click to hide it",
+                        "Seu cursor para quem assiste: na imagem. Clique para escolher",
+                        "Your cursor for viewers: in the picture. Click to choose",
                     ),
                     ACCENT,
                 ),
             };
             tint.set(color);
             if icon_button("own-cursor", glyph::MOUSE, tip) {
-                actions.push(Action::CycleOwnCursor);
+                view.open(Dialog::OwnCursor);
             }
         }
     }
@@ -3610,6 +3612,65 @@ fn dialogs(ui: &Ui, fonts: &Fonts, model: &Model, view: &mut ViewState, actions:
             }
             if let Some(source) = picked {
                 actions.push(Action::Share { room, source });
+                close = true;
+            }
+            ui.separator();
+            if ui.button(tr("Cancelar", "Cancel")) {
+                close = true;
+            }
+        }
+        Dialog::OwnCursor => {
+            heading(
+                ui,
+                fonts,
+                tr(
+                    "Como seus amigos veem o seu cursor",
+                    "How friends see your cursor",
+                ),
+            );
+            ui.text_disabled(tr(
+                "Vale na hora, também durante a transmissão.",
+                "Applies at once, also while sharing.",
+            ));
+            ui.separator();
+            let choices = [
+                (
+                    OwnCursor::Hidden,
+                    tr("Escondido", "Hidden"),
+                    tr(
+                        "Eles não veem o seu cursor.",
+                        "They do not see your cursor.",
+                    ),
+                ),
+                (
+                    OwnCursor::Light,
+                    tr("Leve (recomendado)", "Light (recommended)"),
+                    tr(
+                        "Enviado à parte do vídeo: quase sem custo e chega antes da imagem.",
+                        "Sent apart from the video: almost free, and it arrives before the picture.",
+                    ),
+                ),
+                (
+                    OwnCursor::Image,
+                    tr("Na imagem", "In the picture"),
+                    tr(
+                        "Desenhado no vídeo: exato, mas chega com o atraso dele, e cada movimento vira um quadro.",
+                        "Drawn into the video: exact, but it arrives with its delay, and each movement makes a frame.",
+                    ),
+                ),
+            ];
+            let mut picked = None;
+            for (mode, label, detail) in choices {
+                let chosen = model.settings.own_cursor == mode;
+                if ui.selectable_config(label).selected(chosen).build() {
+                    picked = Some(mode);
+                }
+                ui.indent();
+                ui.text_disabled(detail);
+                ui.unindent();
+            }
+            if let Some(mode) = picked {
+                actions.push(Action::SetOwnCursor(mode));
                 close = true;
             }
             ui.separator();
