@@ -17,6 +17,7 @@ mod audio_out;
 mod check;
 mod clipboard;
 mod contacts;
+mod cursor;
 pub(crate) mod erase;
 mod fanout;
 mod friend_request;
@@ -304,6 +305,13 @@ struct Args {
     /// Viewer with --headless: also decode on the GPU (nothing presented).
     #[arg(long, requires = "headless")]
     decode: bool,
+    /// Host (measurements): the sharer's own cursor (none of this flag nor
+    /// --viewer-cursors: no cursors at all, as before cursors existed).
+    #[arg(long, value_enum)]
+    own_cursor: Option<cursor::OwnCursor>,
+    /// Host (measurements): viewers' cursors on.
+    #[arg(long)]
+    viewer_cursors: bool,
 
     #[command(flatten)]
     network: NetworkArgs,
@@ -612,6 +620,12 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
                     preview_interval: Some(preview::INTERVAL),
                     switches,
                     own_preview: None,
+                    cursors: (args.own_cursor.is_some() || args.viewer_cursors).then(|| {
+                        let control = cursor::host::Control::default();
+                        control.set_own(args.own_cursor.unwrap_or(cursor::OwnCursor::Hidden));
+                        control.set_viewers(args.viewer_cursors);
+                        Arc::new(control)
+                    }),
                 },
                 &STOP,
             ),

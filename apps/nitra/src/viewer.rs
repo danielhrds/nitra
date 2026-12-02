@@ -40,6 +40,7 @@ use transport::{AUDIO_CLOCK_HZ, AudioPacket, Frame, ViewerEvent, ViewerSession};
 use crate::audio_out::{self, AudioOut, AudioReport};
 use crate::check::StreamCheck;
 use crate::contacts::Contacts;
+use crate::cursor::viewer::{View, ViewerCursors};
 use crate::i18n::{Lang, lang, tr};
 use crate::manual::{self, ManualArgs};
 use crate::profile::Profile;
@@ -491,17 +492,24 @@ pub fn run(profile: &Profile, args: &ViewerArgs, stop: &AtomicBool) -> Result<()
         Err(error) => return Err(error.into()),
     };
     let audio_live = audio_out.live();
+    // Where the video is, for cursors drawn over it and this mouse's place.
+    let view: View = Arc::default();
     let network = {
-        let (stop, wanted, counters, gone, audio) = (
+        let (stop, wanted, counters, gone, audio, view) = (
             Arc::clone(&network_stop),
             Arc::clone(&keyframe_wanted),
             Arc::clone(&counters),
             Arc::clone(&host_gone),
             audio_out.sender(),
+            Arc::clone(&view),
         );
         std::thread::Builder::new()
             .name("network".into())
-            .spawn(move || network(session, &frame_tx, &audio, &stop, &wanted, &counters, &gone))?
+            .spawn(move || {
+                network(
+                    session, &frame_tx, &audio, &stop, &wanted, &counters, &gone, &view,
+                )
+            })?
     };
     // Manual sessions have no signaling channel: the media connection
     // ending (`Disconnected`) is how the host's leaving shows.
@@ -586,6 +594,9 @@ pub fn run(profile: &Profile, args: &ViewerArgs, stop: &AtomicBool) -> Result<()
         }
         if args.seconds > 0 && started.elapsed() >= Duration::from_secs(args.seconds) {
             break "time up";
+        }
+        if let Some(presenter) = &presenter {
+            *view.lock().unwrap() = state.size.map(|size| (presenter.hwnd().0 as isize, size));
         }
         let link_stats = *counters.link.lock().unwrap();
         if let Some((mut stats, mut log)) = live.tick(
@@ -1181,6 +1192,7 @@ fn join(
     Ok((session, host_name))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn network(
     mut session: ViewerSession,
     frames: &SyncSender<Frame>,
@@ -1189,10 +1201,15 @@ fn network(
     keyframe_wanted: &AtomicBool,
     counters: &NetworkCounters,
     host_gone: &AtomicBool,
+    view: &View,
 ) {
     // The decoder can only start (or restart after a loss) at a keyframe.
     let mut need_keyframe = true;
     let mut last_request: Option<Instant> = None;
+    // Cursors: started by the sharer's first cursor message (none from an
+    // older sharer, or one with every cursor off).
+    let mut cursors: Option<ViewerCursors> = None;
+    let (cursor_out, cursor_outbox) = mpsc::channel::<crate::cursor::Message>();
     while !stop.load(Ordering::Relaxed) && session.is_alive() {
         if let Err(error) = session.poll(Instant::now() + transport::net::MAX_WAIT) {
             tracing::warn!(%error, "network failed");
@@ -1200,6 +1217,23 @@ fn network(
         }
         if keyframe_wanted.swap(false, Ordering::Relaxed) {
             need_keyframe = true;
+        }
+        while let Some((_, data)) = session.next_message() {
+            let Some(message) = crate::cursor::Message::decode(&data) else {
+                continue;
+            };
+            if cursors.is_none() {
+                cursors =
+                    ViewerCursors::start(Arc::clone(view), cursor_out.clone(), session.waker())
+                        .inspect_err(|error| tracing::warn!(%error, "no cursors"))
+                        .ok();
+            }
+            if let Some(cursors) = &cursors {
+                cursors.send(message);
+            }
+        }
+        while let Ok(message) = cursor_outbox.try_recv() {
+            session.send_message(message.lane(), &message.encode());
         }
         while let Some(event) = session.next_event() {
             match event {
@@ -1251,6 +1285,11 @@ fn network(
     if !counters.connected.load(Ordering::Relaxed) {
         // Counts and kinds only: no address goes to the log.
         tracing::info!(diagnosis = %session.diagnosis(), "never connected");
+    }
+    // The cursor thread says its mouse left the picture as it ends.
+    drop(cursors);
+    while let Ok(message) = cursor_outbox.try_recv() {
+        session.send_message(message.lane(), &message.encode());
     }
     session.close();
 }

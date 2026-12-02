@@ -34,6 +34,8 @@ use transport::{
 };
 
 use crate::contacts::Contacts;
+use crate::cursor::OwnCursor;
+use crate::cursor::host::{Area, Control as CursorControl, HostCursors, Input as CursorInput};
 use crate::fanout::{
     BEHIND_HOLD, BitrateFollower, KeyframeLimiter, Recovery, ViewerRate, encoder_target,
 };
@@ -124,6 +126,9 @@ pub struct HostArgs {
     pub switches: Option<Arc<Mutex<Receiver<Switch>>>>,
     /// The sharer's own live picture (the app's window), if any.
     pub own_preview: Option<Arc<OwnPreview>>,
+    /// The cursors the sharer chose (the app's window; None: no cursors,
+    /// nothing sent).
+    pub cursors: Option<Arc<CursorControl>>,
 }
 
 /// The sharer's own live picture, between the window and the host: the
@@ -206,8 +211,14 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
         mut size,
         mut window_app,
         mut source_window,
+        area,
     } = start_capture(&device, &adapters, &args.source, args.fps)?;
     let mut source = args.source.clone();
+    // Cursors: the capture draws the sharer's cursor into the picture only
+    // in image mode; the cursor thread places cursors on the shared area.
+    let mut cursor_switch = capture.cursor_switch();
+    let cursor_area: crate::cursor::host::Shared =
+        Arc::new(Mutex::new(area.map(|area| (area, size))));
     let pipeline = start_pipeline(&device, adapter, capture, size, args.fps, args.bitrate_bps)?;
     let encoder = pipeline
         .selection()
@@ -414,6 +425,11 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
         args.preview_interval
             .filter(|_| args.room.is_some() && !matches!(args.source, Source::Camera { .. })),
     );
+    // The cursor thread, while any cursor is on; viewers it was told of
+    // (their message lanes open); what it sends.
+    let mut cursors: Option<HostCursors> = None;
+    let mut cursor_peers: HashSet<PeerId> = HashSet::new();
+    let (cursor_out, cursor_outbox) = mpsc::channel::<(PeerId, crate::cursor::Message)>();
     // An error that ends the share after the cleanup below.
     let mut fatal: Option<Box<dyn Error>> = None;
     while !stop.load(Ordering::Relaxed)
@@ -437,6 +453,8 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
                     continue;
                 }
             };
+            cursor_switch = started.capture.cursor_switch();
+            *cursor_area.lock().unwrap() = started.area.map(|area| (area, started.size));
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let _ = command_tx.send(Command::Release(reply_tx));
             if let Ok(report) = reply_rx.recv_timeout(Duration::from_secs(5))
@@ -553,6 +571,11 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
                 },
                 Request::Left(peer) => {
                     log_peer(&session, peer, "viewer left");
+                    if cursor_peers.remove(&peer)
+                        && let Some(cursors) = &cursors
+                    {
+                        cursors.send(CursorInput::Left(peer));
+                    }
                     session.remove(peer);
                     watchers.remove(&peer);
                     recovery.forget(peer);
@@ -580,6 +603,11 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
                 }
                 HostEvent::Disconnected(peer) => {
                     tracing::info!(peer = peer.0, "viewer lost");
+                    if cursor_peers.remove(&peer)
+                        && let Some(cursors) = &cursors
+                    {
+                        cursors.send(CursorInput::Left(peer));
+                    }
                     watchers.remove(&peer);
                     estimates.remove(&peer);
                     recovery.forget(peer);
@@ -605,6 +633,20 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
                 }
             }
         }
+        follow_cursors(
+            &mut session,
+            args.cursors.as_ref(),
+            &mut cursors,
+            &mut cursor_peers,
+            &cursor_switch,
+            &CursorLinks {
+                area: &cursor_area,
+                watchers: &watchers,
+                out: &cursor_out,
+                outbox: &cursor_outbox,
+                waker: &waker,
+            },
+        );
         let now = Instant::now();
         // Viewers that asked, or that the transport holds until a keyframe
         // (fell behind, or one went out but did not fit their link).
@@ -713,6 +755,9 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
     if let Some(audience) = &args.audience {
         audience.lock().unwrap().clear();
     }
+    // The viewers' cursors leave this screen (viewers drop theirs as the
+    // connection ends).
+    drop(cursors);
 
     // Shutdown: tell the viewers, stop accepting, stop encoding.
     for (_, mut viewer) in channels.lock().unwrap().drain() {
@@ -784,6 +829,77 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
     Ok(())
 }
 
+/// What the cursor thread works with, owned by the network loop.
+struct CursorLinks<'a> {
+    area: &'a crate::cursor::host::Shared,
+    watchers: &'a HashMap<PeerId, (PublicKey, String)>,
+    out: &'a Sender<(PeerId, crate::cursor::Message)>,
+    outbox: &'a Receiver<(PeerId, crate::cursor::Message)>,
+    waker: &'a Waker,
+}
+
+/// Cursors, once per wake of the network loop: the capture draws the
+/// sharer's cursor or not, the cursor thread starts or stops as the sharer
+/// chose, learns which viewers can get messages, gets what viewers sent,
+/// and what it sends goes out. With every cursor off this only drains what
+/// viewers may still send (nothing, normally) and reads two flags.
+fn follow_cursors(
+    session: &mut HostSession,
+    control: Option<&Arc<CursorControl>>,
+    cursors: &mut Option<HostCursors>,
+    peers: &mut HashSet<PeerId>,
+    switch: &capture::CursorSwitch,
+    links: &CursorLinks,
+) {
+    let wanted = control.is_some_and(|c| c.needs_thread());
+    switch.set(control.is_some_and(|c| c.own() == OwnCursor::Image));
+    match (wanted, cursors.is_some()) {
+        (true, false) => {
+            let control = control.expect("wanted means a control");
+            *cursors = HostCursors::start(
+                Arc::clone(control),
+                Arc::clone(links.area),
+                Vec::new(),
+                links.out.clone(),
+                links.waker.clone(),
+            )
+            .inspect_err(|error| tracing::warn!(%error, "no cursors"))
+            .ok();
+            peers.clear();
+        }
+        (false, true) => {
+            // Its last messages (cursors off) are in the outbox.
+            *cursors = None;
+            peers.clear();
+        }
+        _ => {}
+    }
+    while let Some((peer, _, data)) = session.next_message() {
+        if let (Some(cursors), Some(message)) = (&*cursors, crate::cursor::Message::decode(&data)) {
+            cursors.send(CursorInput::Message(peer, message));
+        }
+    }
+    if let Some(hub) = &*cursors {
+        // Viewers whose lanes opened (an older viewer never opens them, so
+        // it is never sent anything).
+        for (&peer, (_, name)) in links.watchers {
+            if !peers.contains(&peer)
+                && session.has_lane(peer, transport::Lane::Live)
+                && session.has_lane(peer, transport::Lane::Reliable)
+            {
+                peers.insert(peer);
+                hub.send(CursorInput::Joined {
+                    peer,
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    while let Ok((peer, message)) = links.outbox.try_recv() {
+        session.send_message(peer, message.lane(), &message.encode());
+    }
+}
+
 /// A capture of a source, and what goes with it.
 struct Started {
     capture: capture::Capture,
@@ -793,6 +909,8 @@ struct Started {
     window_app: Option<u32>,
     /// The synthetic test window, owned here.
     source_window: Option<SourceWindow>,
+    /// Where it is on this screen, for cursors (None: a camera).
+    area: Option<Area>,
 }
 
 fn start_capture(
@@ -821,6 +939,7 @@ fn start_capture(
                 capture,
                 size: (width, height),
                 window_app: None,
+                area: Some(Area::Window(window.hwnd)),
                 source_window: Some(window),
             }
         }
@@ -851,6 +970,7 @@ fn start_capture(
                 size: (*width, *height),
                 window_app,
                 source_window: None,
+                area: Some(Area::Window(window.0 as isize)),
             }
         }
         &Source::Monitor { index, size } => {
@@ -882,6 +1002,12 @@ fn start_capture(
                 size,
                 window_app: None,
                 source_window: None,
+                area: Some(Area::Monitor(windows::Win32::Foundation::RECT {
+                    left: desktop.left,
+                    top: desktop.top,
+                    right: desktop.right,
+                    bottom: desktop.bottom,
+                })),
             }
         }
         Source::Camera { name } => {
@@ -900,6 +1026,7 @@ fn start_capture(
                 size,
                 window_app: None,
                 source_window: None,
+                area: None,
             }
         }
     })

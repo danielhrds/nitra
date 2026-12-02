@@ -257,6 +257,7 @@ impl Sharing {
             preview_interval: options.preview_interval,
             switches: Some(Arc::new(Mutex::new(switch_requests))),
             own_preview: Some(Arc::clone(&own_preview)),
+            cursors: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
