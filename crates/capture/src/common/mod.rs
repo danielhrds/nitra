@@ -169,6 +169,8 @@ pub(crate) struct ThreadContext {
     pub options: CaptureOptions,
     pub slot: Arc<LatestSlot<GpuFrame, CaptureEnd>>,
     pub counters: Arc<Counters>,
+    /// Whether the cursor is wanted in frames now ([`CursorSwitch`]).
+    pub cursor: Arc<AtomicBool>,
     /// Owned by `Capture`, which joins this thread before closing it.
     stop_event: isize,
 }
@@ -191,11 +193,33 @@ pub struct Capture {
     backend: &'static str,
     slot: Arc<LatestSlot<GpuFrame, CaptureEnd>>,
     counters: Arc<Counters>,
+    cursor: Arc<AtomicBool>,
     stop_event: OwnedEvent,
     thread: Option<JoinHandle<CaptureReport>>,
 }
 
+/// Turns the cursor in a running capture's frames on or off (WGC applies it
+/// on the capture thread's next wake-up, at most ~250 ms later; DXGI never
+/// draws it). Starts as [`CaptureOptions::cursor`].
+#[derive(Clone, Debug)]
+pub struct CursorSwitch(Arc<AtomicBool>);
+
+impl CursorSwitch {
+    pub fn set(&self, shown: bool) {
+        self.0.store(shown, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 impl Capture {
+    /// The cursor switch of this capture (kept after it is handed on).
+    pub fn cursor_switch(&self) -> CursorSwitch {
+        CursorSwitch(Arc::clone(&self.cursor))
+    }
+
     /// Waits up to `timeout` for the newest frame or the end of the capture.
     pub fn next(&self, timeout: Duration) -> Taken<GpuFrame, CaptureEnd> {
         self.slot.take(timeout)
@@ -258,11 +282,13 @@ where
     let stop_event = OwnedEvent::new(true).map_err(|error| format!("stop event: {error}"))?;
     let slot = Arc::new(LatestSlot::new());
     let counters = Arc::new(Counters::default());
+    let cursor = Arc::new(AtomicBool::new(options.cursor));
     let context = ThreadContext {
         device: device.clone(),
         options,
         slot: Arc::clone(&slot),
         counters: Arc::clone(&counters),
+        cursor: Arc::clone(&cursor),
         stop_event: stop_event.raw(),
     };
 
@@ -277,6 +303,7 @@ where
             backend,
             slot,
             counters,
+            cursor,
             stop_event,
             thread: Some(thread),
         }),

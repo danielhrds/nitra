@@ -57,6 +57,8 @@ pub(super) struct WgcBackend {
     closed_token: i64,
     delivery: Delivery,
     settings: AcceptedSettings,
+    /// The cursor setting last given to the session.
+    cursor: bool,
 }
 
 impl WgcBackend {
@@ -132,7 +134,18 @@ impl WgcBackend {
                 border_hidden,
                 min_update_interval_set,
             },
+            cursor: options.cursor,
         })
+    }
+
+    /// Applies a change of the cursor switch (cheap when nothing changed).
+    fn follow_cursor_switch(&mut self, context: &ThreadContext) {
+        let wanted = context.cursor.load(Ordering::Relaxed);
+        if wanted != self.cursor {
+            self.cursor = wanted;
+            // Older Windows builds lack the setting: then it stays as it was.
+            let _ = self.session.SetIsCursorCaptureEnabled(wanted);
+        }
     }
 
     /// Whether a captured window no longer exists. WGC's `Closed` event did
@@ -198,6 +211,7 @@ impl Backend for WgcBackend {
             if self.closed.load(Ordering::Acquire) || self.window_gone() {
                 return CaptureEnd::SourceClosed;
             }
+            self.follow_cursor_switch(context);
 
             // Keep only the newest waiting frame.
             let mut newest: Option<Direct3D11CaptureFrame> = None;

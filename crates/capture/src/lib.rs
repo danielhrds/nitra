@@ -13,6 +13,6 @@ pub mod test_window;
 pub mod wgc;
 
 pub use common::{
-    Capture, CaptureEnd, CaptureOptions, CaptureReport, CounterSnapshot, LatestSlot, RateLimiter,
-    Taken,
+    Capture, CaptureEnd, CaptureOptions, CaptureReport, CounterSnapshot, CursorSwitch, LatestSlot,
+    RateLimiter, Taken,
 };
