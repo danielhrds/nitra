@@ -14,6 +14,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
 use crate::budget::{Decision, SendBudget};
+use crate::diagnosis::{Diagnosis, RemoteCandidates};
 use crate::gather::{self, Gathered, NetworkConfig};
 use crate::impair::{ImpairmentConfig, ImpairmentStats};
 use crate::net::{MAX_WAIT, NetSocket, Waker, Woke};
@@ -62,6 +63,8 @@ pub struct PeerStats {
     pub path: Option<(SocketAddr, SocketAddr)>,
     /// Loss this viewer reports for what we send, and the round trip.
     pub link: LinkStats,
+    /// What crossed the wire and how far the connection got.
+    pub diagnosis: Diagnosis,
 }
 
 struct Peer {
@@ -80,6 +83,7 @@ struct Peer {
     /// (local, remote) addresses the last datagram from this viewer used.
     path: Option<(SocketAddr, SocketAddr)>,
     link: LinkStats,
+    diagnosis: Diagnosis,
 }
 
 pub struct HostSession {
@@ -163,9 +167,13 @@ impl HostSession {
     pub fn accept(&mut self, offer: &str) -> Result<(PeerId, String), TransportError> {
         let now = Instant::now();
         let mut rtc = self.new_rtc(now);
+        let remote = RemoteCandidates::from_sdp(offer);
         let offer = SdpOffer::from_sdp_string(offer).map_err(TransportError::from_display)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
         let id = self.add_peer(rtc, None, (None, None), now);
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) {
+            peer.diagnosis.remote = remote;
+        }
         Ok((id, answer.to_sdp_string()))
     }
 
@@ -196,6 +204,7 @@ impl HostSession {
             .pending
             .take()
             .ok_or_else(|| TransportError("answer already applied".into()))?;
+        peer.diagnosis.remote = RemoteCandidates::from_sdp(answer);
         let answer = SdpAnswer::from_sdp_string(answer).map_err(TransportError::from_display)?;
         peer.rtc.sdp_api().accept_answer(pending, answer)?;
         drain(peer, &self.socket, &mut self.events);
@@ -236,6 +245,7 @@ impl HostSession {
             times_behind: 0,
             path: None,
             link: LinkStats::default(),
+            diagnosis: Diagnosis::default(),
         };
         drain(&mut peer, &self.socket, &mut self.events);
         self.peers.push(peer);
@@ -266,6 +276,7 @@ impl HostSession {
                     route: p.path.map(|(_, remote)| crate::Route::of(remote)),
                     ..p.link
                 },
+                diagnosis: p.diagnosis,
             })
             .collect()
     }
@@ -365,6 +376,7 @@ impl HostSession {
                         // A malformed datagram from a peer costs that datagram,
                         // not the session.
                         peer.path = Some((to, from));
+                        peer.diagnosis.received.count(&self.buf[..n]);
                         if let Err(error) = peer.rtc.handle_input(input) {
                             tracing::debug!(peer = peer.id.0, %error, "datagram rejected");
                         }
@@ -414,14 +426,21 @@ fn drain(peer: &mut Peer, socket: &NetSocket, events: &mut VecDeque<HostEvent>) 
                 peer.timeout = t;
                 return;
             }
-            Output::Transmit(t) => socket.send_to(&t.contents, t.source, t.destination),
+            Output::Transmit(t) => {
+                peer.diagnosis.sent.count(&t.contents);
+                socket.send_to(&t.contents, t.source, t.destination);
+            }
             Output::Event(event) => match event {
                 Event::Connected => {
+                    peer.diagnosis.secured = true;
                     peer.connected = true;
                     events.push_back(HostEvent::Connected(peer.id));
                 }
-                Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                    peer.rtc.disconnect();
+                Event::IceConnectionStateChange(state) => {
+                    peer.diagnosis.ice_changed(state);
+                    if state == IceConnectionState::Disconnected {
+                        peer.rtc.disconnect();
+                    }
                 }
                 Event::MediaAdded(added) => match added.kind {
                     MediaKind::Video => peer.video_mid = Some(added.mid),

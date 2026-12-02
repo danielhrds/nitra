@@ -91,6 +91,40 @@ fn frames_arrive_intact() {
 }
 
 #[test]
+fn the_diagnosis_follows_the_connection() {
+    let mut host = host();
+    let (viewer, peer) = connect(&mut host);
+    let mut pair = Pair { host, viewer };
+    // Before any datagram: nothing arrived, the other side's address known.
+    let before = pair.viewer.diagnosis();
+    assert_eq!(before.verdict(), "nothing arrived from the other PC");
+    assert_eq!(before.remote.local_network, 1);
+    wait_connected(&mut pair);
+    stream(&mut pair, 0, 30);
+
+    let viewer = pair.viewer.diagnosis();
+    let host = pair
+        .host
+        .peer_stats()
+        .into_iter()
+        .find(|s| s.id == peer)
+        .unwrap()
+        .diagnosis;
+    for (side, d) in [("viewer", viewer), ("host", host)] {
+        assert_eq!(d.verdict(), "connected", "{side}: {d}");
+        assert!(d.path_found, "{side}: {d}");
+        assert_eq!(d.remote.local_network, 1, "{side}: {d}");
+        assert!(d.sent.checks > 0 && d.received.checks > 0, "{side}: {d}");
+        assert!(d.sent.answers > 0 && d.received.answers > 0, "{side}: {d}");
+        assert!(d.sent.dtls > 0 && d.received.dtls > 0, "{side}: {d}");
+    }
+    assert!(
+        host.sent.media >= 30 && viewer.received.media >= 30,
+        "{host} / {viewer}"
+    );
+}
+
+#[test]
 fn keyframe_request_reaches_the_host() {
     let mut host = host();
     let (viewer, peer) = connect(&mut host);

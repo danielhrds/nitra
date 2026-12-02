@@ -11,6 +11,7 @@ use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
+use crate::diagnosis::{Diagnosis, RemoteCandidates};
 use crate::gather::{self, Gathered, NetworkConfig};
 use crate::impair::{ImpairmentConfig, ImpairmentStats};
 use crate::net::{MAX_WAIT, NetSocket, Waker, Woke};
@@ -60,6 +61,7 @@ pub struct ViewerSession {
     gathered: Gathered,
     path: Option<(SocketAddr, SocketAddr)>,
     stats: LinkStats,
+    diagnosis: Diagnosis,
 }
 
 impl ViewerSession {
@@ -91,6 +93,7 @@ impl ViewerSession {
         let addrs: Vec<SocketAddr> = addresses.iter().map(|a| SocketAddr::new(a.ip, 0)).collect();
         let mut socket = NetSocket::bind_all(&addrs)?;
         let gathered = gather::gather(&mut socket, &addresses, network);
+        let remote = RemoteCandidates::from_sdp(offer);
         let offer = SdpOffer::from_sdp_string(offer).map_err(TransportError::from_display)?;
         let now = Instant::now();
         let mut rtc = crate::rtc_config().build(now);
@@ -110,6 +113,10 @@ impl ViewerSession {
             gathered,
             path: None,
             stats: LinkStats::default(),
+            diagnosis: Diagnosis {
+                remote,
+                ..Diagnosis::default()
+            },
         };
         session.drain();
         Ok((session, answer.to_sdp_string()))
@@ -119,6 +126,12 @@ impl ViewerSession {
     /// ICE chose.
     pub fn path(&self) -> Option<(SocketAddr, SocketAddr)> {
         self.path
+    }
+
+    /// What crossed the wire so far and how far the connection got (for the
+    /// log when it fails).
+    pub fn diagnosis(&self) -> Diagnosis {
+        self.diagnosis
     }
 
     /// The candidates offered, the STUN answers and the NAT hint.
@@ -159,6 +172,7 @@ impl ViewerSession {
             gathered,
             path: None,
             stats: LinkStats::default(),
+            diagnosis: Diagnosis::default(),
         };
         Ok((session, offer.to_sdp_string()))
     }
@@ -168,6 +182,7 @@ impl ViewerSession {
             .pending
             .take()
             .ok_or_else(|| TransportError("answer already applied".into()))?;
+        self.diagnosis.remote = RemoteCandidates::from_sdp(answer);
         let answer = SdpAnswer::from_sdp_string(answer).map_err(TransportError::from_display)?;
         self.rtc.sdp_api().accept_answer(pending, answer)?;
         self.drain();
@@ -236,6 +251,7 @@ impl ViewerSession {
                     {
                         // A malformed datagram costs that datagram, not the session.
                         self.path = Some((to, from));
+                        self.diagnosis.received.count(&self.buf[..n]);
                         if let Err(error) = self.rtc.handle_input(input) {
                             tracing::debug!(%error, "datagram rejected");
                         }
@@ -278,12 +294,21 @@ impl ViewerSession {
                     self.timeout = t;
                     return;
                 }
-                Output::Transmit(t) => self.socket.send_to(&t.contents, t.source, t.destination),
+                Output::Transmit(t) => {
+                    self.diagnosis.sent.count(&t.contents);
+                    self.socket.send_to(&t.contents, t.source, t.destination);
+                }
                 Output::Event(event) => match event {
-                    Event::Connected => self.events.push_back(ViewerEvent::Connected),
-                    Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
-                        self.rtc.disconnect();
-                        self.events.push_back(ViewerEvent::Disconnected);
+                    Event::Connected => {
+                        self.diagnosis.secured = true;
+                        self.events.push_back(ViewerEvent::Connected);
+                    }
+                    Event::IceConnectionStateChange(state) => {
+                        self.diagnosis.ice_changed(state);
+                        if state == IceConnectionState::Disconnected {
+                            self.rtc.disconnect();
+                            self.events.push_back(ViewerEvent::Disconnected);
+                        }
                     }
                     Event::MediaAdded(added) => match added.kind {
                         MediaKind::Video => self.mid = self.mid.or(Some(added.mid)),
