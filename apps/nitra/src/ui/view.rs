@@ -14,6 +14,7 @@ use rooms::{Role, Screen};
 use super::model::{Connection, Model, RoomState, Stream};
 use super::settings::{self, Fluidity, PREVIEW_CHOICES, Settings};
 use super::share::ShareSource;
+use crate::cursor::OwnCursor;
 use crate::i18n::{self, Lang, decimal, lang, thousands, tr};
 
 // ---------------------------------------------------------------- palette
@@ -176,6 +177,10 @@ mod glyph {
     pub const VIEW: &str = "\u{E890}";
     /// A person with a plus (asking someone to be a friend).
     pub const ADD_FRIEND: &str = "\u{E8FA}";
+    /// A mouse (your own cursor, as viewers see it).
+    pub const MOUSE: &str = "\u{E962}";
+    /// People (viewers' cursors).
+    pub const PEOPLE: &str = "\u{E716}";
 }
 
 const SIDEBAR_MIN: f32 = 200.0;
@@ -267,6 +272,10 @@ pub enum Action {
     ToggleSharePanel,
     /// Show or hide the live picture of your own share (saved).
     ToggleOwnPreview,
+    /// Your own cursor: hidden, light, in the picture, in turn (saved).
+    CycleOwnCursor,
+    /// Viewers' cursors on or off in your screen share (not saved).
+    ToggleViewerCursors,
     OpenSettings,
     SaveSettings(Box<Settings>),
     /// Open this profile's logs folder in Explorer.
@@ -2757,15 +2766,18 @@ fn screen_strip(
     let mid = y + STRIP_H / 2.0;
     // Buttons from the right.
     let mut bx = right;
+    // The next icon's color (a switch that is on, or off, reads by it).
+    let tint = std::cell::Cell::new(TEXT);
     let mut icon_button = |id: &str, glyph: &str, tip: &str| -> bool {
         bx -= 28.0;
+        let color = tint.replace(TEXT);
         let clicked = p.round_button(
             &format!("{id}-{key}"),
             [bx + 14.0, mid],
             26.0,
             CARD,
             None,
-            |center| p.icon(glyph, center, 12.0, TEXT),
+            |center| p.icon(glyph, center, 12.0, color),
         );
         if p.ui.is_item_hovered() {
             p.ui.tooltip_text(tip);
@@ -2881,6 +2893,57 @@ fn screen_strip(
         };
         if icon_button("own-preview", glyph::VIEW, tip) {
             actions.push(Action::ToggleOwnPreview);
+        }
+        // Cursors: a camera has none.
+        if !camera {
+            let (tip, on) = if model.viewer_cursors {
+                (
+                    tr(
+                        "Cursores de quem assiste: ligados (eles veem os de todos, e você os vê na sua tela). Clique para desligar",
+                        "Viewers' cursors: on (they see everyone's, and you see them on your screen). Click to turn off",
+                    ),
+                    true,
+                )
+            } else {
+                (
+                    tr(
+                        "Cursores de quem assiste: desligados. Clique para ligar",
+                        "Viewers' cursors: off. Click to turn on",
+                    ),
+                    false,
+                )
+            };
+            tint.set(if on { ACCENT } else { MUTED });
+            if icon_button("viewer-cursors", glyph::PEOPLE, tip) {
+                actions.push(Action::ToggleViewerCursors);
+            }
+            let (tip, color) = match model.settings.own_cursor {
+                OwnCursor::Hidden => (
+                    tr(
+                        "Seu cursor: escondido. Clique para mostrar (leve)",
+                        "Your cursor: hidden. Click to show it (light)",
+                    ),
+                    MUTED,
+                ),
+                OwnCursor::Light => (
+                    tr(
+                        "Seu cursor: leve (enviado à parte, quase sem custo). Clique para pô-lo na imagem",
+                        "Your cursor: light (sent apart, almost free). Click to put it in the picture",
+                    ),
+                    TEXT,
+                ),
+                OwnCursor::Image => (
+                    tr(
+                        "Seu cursor: na imagem (exato, cada movimento gera um quadro). Clique para escondê-lo",
+                        "Your cursor: in the picture (exact; each movement makes a frame). Click to hide it",
+                    ),
+                    ACCENT,
+                ),
+            };
+            tint.set(color);
+            if icon_button("own-cursor", glyph::MOUSE, tip) {
+                actions.push(Action::CycleOwnCursor);
+            }
         }
     }
     // A camera reads as someone's camera (its device name says little);

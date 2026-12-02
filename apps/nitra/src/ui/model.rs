@@ -214,6 +214,8 @@ pub struct Model {
     pub own_preview: bool,
     /// Our camera's live picture is shown on its card likewise.
     pub own_camera_preview: bool,
+    /// Viewers' cursors are on in our screen share (off with each new one).
+    pub viewer_cursors: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +270,7 @@ impl Model {
             gpu: None,
             own_preview: false,
             own_camera_preview: false,
+            viewer_cursors: false,
         }
     }
 

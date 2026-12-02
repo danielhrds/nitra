@@ -11,6 +11,8 @@ use std::thread::JoinHandle;
 use identity::Identity;
 use signaling::signed::Trust;
 
+use crate::cursor::OwnCursor;
+use crate::cursor::host::Control as CursorControl;
 use crate::host::{self, AudioPlan, HostArgs, Source, Watcher, WindowTarget};
 use crate::i18n::tr;
 use crate::profile::Profile;
@@ -28,6 +30,8 @@ pub struct ShareOptions {
     pub preview_interval: Option<std::time::Duration>,
     /// Left out of a whole-screen share's sound, besides Discord and nitra.
     pub audio_exclude: Vec<String>,
+    /// How the sharer's own cursor is shown (None: no cursors, a camera).
+    pub own_cursor: Option<OwnCursor>,
 }
 
 impl ShareOptions {
@@ -38,6 +42,7 @@ impl ShareOptions {
             bitrate_bps: settings.bitrate_bps(),
             preview_interval: settings.preview_interval(),
             audio_exclude: settings.audio_exclude.clone(),
+            own_cursor: Some(settings.own_cursor),
         }
     }
 
@@ -50,6 +55,7 @@ impl ShareOptions {
             bitrate_bps: CAMERA_BITRATE_BPS,
             preview_interval: None,
             audio_exclude: Vec::new(),
+            own_cursor: None,
         }
     }
 }
@@ -189,6 +195,8 @@ pub struct Sharing {
     max_size: (u32, u32),
     /// The sharer's own live picture (on when the window wants it).
     own_preview: Arc<host::OwnPreview>,
+    /// The cursors chosen (None: a camera, which has none).
+    cursors: Option<Arc<CursorControl>>,
     /// Where switch outcomes go, and how to wake the window for them.
     switched: Sender<ShareSwitched>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -236,6 +244,12 @@ impl Sharing {
         let audience = Arc::new(Mutex::new(Vec::new()));
         let (switches, switch_requests) = mpsc::channel();
         let own_preview = Arc::new(host::OwnPreview::default());
+        // Viewers' cursors start off with every share.
+        let cursors = options.own_cursor.map(|own| {
+            let control = CursorControl::default();
+            control.set_own(own);
+            Arc::new(control)
+        });
         let args = HostArgs {
             // Any free port: the window's local signaling is not used, and
             // a fixed one would clash with another instance on this PC.
@@ -257,7 +271,7 @@ impl Sharing {
             preview_interval: options.preview_interval,
             switches: Some(Arc::new(Mutex::new(switch_requests))),
             own_preview: Some(Arc::clone(&own_preview)),
-            cursors: None,
+            cursors: cursors.clone(),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -287,9 +301,24 @@ impl Sharing {
             switches,
             max_size: options.max_size,
             own_preview,
+            cursors,
             switched,
             wake,
         })
+    }
+
+    /// How the sharer's own cursor is shown, from now on.
+    pub fn set_own_cursor(&self, own: OwnCursor) {
+        if let Some(cursors) = &self.cursors {
+            cursors.set_own(own);
+        }
+    }
+
+    /// Viewers' cursors on or off, from now on.
+    pub fn set_viewer_cursors(&self, on: bool) {
+        if let Some(cursors) = &self.cursors {
+            cursors.set_viewers(on);
+        }
     }
 
     /// Turns the sharer's own live picture on or off.

@@ -585,6 +585,27 @@ impl App {
                 settings.own_preview = !settings.own_preview;
                 self.save_settings(settings);
             }
+            Action::CycleOwnCursor => {
+                use crate::cursor::OwnCursor;
+                let mut settings = self.settings.get().clone();
+                settings.own_cursor = match settings.own_cursor {
+                    OwnCursor::Hidden => OwnCursor::Light,
+                    OwnCursor::Light => OwnCursor::Image,
+                    OwnCursor::Image => OwnCursor::Hidden,
+                };
+                for sharing in &self.shares {
+                    sharing.set_own_cursor(settings.own_cursor);
+                }
+                self.save_settings(settings);
+            }
+            Action::ToggleViewerCursors => {
+                let on = !self.model.viewer_cursors;
+                self.model.viewer_cursors = on;
+                let screen = self.model.sharing.as_ref().map(|s| s.id);
+                if let Some(sharing) = self.shares.iter().find(|s| Some(s.id) == screen) {
+                    sharing.set_viewer_cursors(on);
+                }
+            }
             Action::ToggleSharePanel => {
                 let mut settings = self.settings.get().clone();
                 settings.share_panel_hidden = !settings.share_panel_hidden;
@@ -1013,6 +1034,8 @@ impl App {
             Ok(sharing) => {
                 tracing::info!(id, source = %source.label(), "sharing");
                 self.shares.push(sharing);
+                // A new share starts with viewers' cursors off.
+                self.model.viewer_cursors = false;
                 self.model.sharing = Some(model::LocalShare {
                     id,
                     room,

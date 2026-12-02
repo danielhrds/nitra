@@ -156,6 +156,8 @@ pub struct Settings {
     /// Show a live picture of your own share on its card (off: nothing is
     /// spent on it).
     pub own_preview: bool,
+    /// How your own cursor reaches viewers of your screen.
+    pub own_cursor: crate::cursor::OwnCursor,
     /// The language the app is shown in.
     pub language: LanguageChoice,
     /// The camera "Ligar câmera" turns on (its name as Windows lists it);
@@ -192,6 +194,7 @@ impl Default for Settings {
             volumes: Vec::new(),
             share_panel_hidden: false,
             own_preview: false,
+            own_cursor: crate::cursor::OwnCursor::Light,
             language: LanguageChoice::Auto,
             camera: None,
             check_updates: true,
@@ -403,6 +406,7 @@ mod tests {
             }],
             share_panel_hidden: true,
             own_preview: true,
+            own_cursor: crate::cursor::OwnCursor::Image,
             language: LanguageChoice::English,
             camera: Some("Iriun Webcam".into()),
             check_updates: false,
