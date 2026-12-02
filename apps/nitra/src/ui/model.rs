@@ -4,6 +4,7 @@
 //! out, so every case is unit tested; the window only draws it.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use rooms::{Member, Presence, Role, RoomEvent, RoomKind, Screen};
 pub use signaling::Stream;
@@ -11,6 +12,7 @@ pub use signaling::Stream;
 use super::store::SavedRoom;
 use crate::host::Watcher;
 use crate::i18n::{Lang, lang, tr};
+use crate::room::STOP_GRACE;
 use crate::viewer::LiveStats;
 
 /// A video someone shares, by its id: their key for their screen,
@@ -74,6 +76,20 @@ pub struct RoomState {
     pub previews: HashMap<String, PreviewImage>,
     /// A friendship (a room of two): its name is the friend's.
     pub friend: bool,
+    /// Watched videos the room stopped showing, by [`stream_id`]: kept
+    /// live for [`STOP_GRACE`], since a sharer's own link to the room can
+    /// drop and come back while their video goes on.
+    pub held: HashMap<String, HeldStream>,
+}
+
+/// A watched video gone from the room's presence, still shown for a while.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldStream {
+    pub key: String,
+    pub stream: Stream,
+    pub screen: Screen,
+    /// When the room stopped showing it (or came back without it).
+    pub since: Instant,
 }
 
 /// A preview the app turned into a texture.
@@ -96,15 +112,73 @@ impl RoomState {
             presence: HashMap::new(),
             previews: HashMap::new(),
             friend: saved.friend,
+            held: HashMap::new(),
+        }
+    }
+
+    /// What `key` shares of `stream` now, by the room's presence.
+    fn shared_now(&self, key: &str, stream: Stream) -> Option<&Screen> {
+        self.presence.get(key).and_then(|p| shared(p, stream))
+    }
+
+    /// The videos to show: the room's presence, plus the held ones it no
+    /// longer shows.
+    fn shown(&self) -> Vec<(String, Stream, Screen)> {
+        let live = self.presence.values().flat_map(|p| {
+            [Stream::Screen, Stream::Camera]
+                .into_iter()
+                .filter_map(move |stream| Some((p.key.clone(), stream, shared(p, stream)?.clone())))
+        });
+        let held = self
+            .held
+            .values()
+            .filter(|h| self.shared_now(&h.key, h.stream).is_none())
+            .map(|h| (h.key.clone(), h.stream, h.screen.clone()));
+        live.chain(held).collect()
+    }
+
+    /// After an event: holds each watched video (`before`: key, stream and
+    /// what the room showed of it) the room stopped showing, and lets go of
+    /// those it shows again. A welcome restarts the wait of those still
+    /// missing, as the room watch does: the sharer gets the whole grace
+    /// once we are back.
+    fn hold_missing(
+        &mut self,
+        before: Vec<(String, Stream, Option<Screen>)>,
+        welcome: bool,
+        now: Instant,
+    ) {
+        if matches!(self.connection, Connection::Ended(_)) {
+            self.held.clear();
+            return;
+        }
+        for (key, stream, screen) in before {
+            let id = stream_id(&key, stream);
+            if self.shared_now(&key, stream).is_some() {
+                self.held.remove(&id);
+            } else if let Some(held) = self.held.get_mut(&id) {
+                if welcome {
+                    held.since = now;
+                }
+            } else if let Some(screen) = screen {
+                let held = HeldStream {
+                    key,
+                    stream,
+                    screen,
+                    since: now,
+                };
+                self.held.insert(id, held);
+            }
         }
     }
 
     /// Screens live now: (key, name of who shares it, screen), oldest first.
     pub fn live_screens(&self) -> Vec<(String, String, Screen)> {
         let mut screens: Vec<_> = self
-            .presence
-            .values()
-            .filter_map(|p| Some((p.key.clone(), self.member_name(&p.key), p.screen.clone()?)))
+            .shown()
+            .into_iter()
+            .filter(|(_, stream, _)| *stream == Stream::Screen)
+            .map(|(key, _, screen)| (key.clone(), self.member_name(&key), screen))
             .collect();
         screens.sort_by_key(|(_, _, s)| s.started_at);
         screens
@@ -113,17 +187,12 @@ impl RoomState {
     /// Screens and cameras live now, each its own video, oldest first.
     pub fn live_streams(&self) -> Vec<LiveStream> {
         let mut streams: Vec<LiveStream> = self
-            .presence
-            .values()
-            .flat_map(|p| {
-                [Stream::Screen, Stream::Camera]
-                    .into_iter()
-                    .filter_map(move |stream| Some((p, stream, shared(p, stream)?.clone())))
-            })
-            .map(|(p, stream, screen)| LiveStream {
-                id: stream_id(&p.key, stream),
-                key: p.key.clone(),
-                who: self.member_name(&p.key),
+            .shown()
+            .into_iter()
+            .map(|(key, stream, screen)| LiveStream {
+                id: stream_id(&key, stream),
+                who: self.member_name(&key),
+                key,
                 stream,
                 screen,
             })
@@ -152,11 +221,13 @@ impl RoomState {
         self.members.iter().find(|m| m.key == key).map(|m| m.role)
     }
 
-    /// Something to watch: a screen or a camera.
+    /// Something to watch: a screen or a camera (held ones too).
     pub fn is_live(&self) -> bool {
-        self.presence
-            .values()
-            .any(|p| p.screen.is_some() || p.camera.is_some())
+        !self.held.is_empty()
+            || self
+                .presence
+                .values()
+                .any(|p| p.screen.is_some() || p.camera.is_some())
     }
 }
 
@@ -307,9 +378,23 @@ impl Model {
     pub fn apply(&mut self, id: &str, event: RoomEvent) -> Vec<Effect> {
         let mut effects = Vec::new();
         let me = self.me.clone();
+        let watched: Vec<(String, Stream)> = self
+            .watching
+            .iter()
+            .filter(|w| w.room == id)
+            .map(|w| (w.key.clone(), w.stream))
+            .collect();
         let Some(room) = self.room_mut(id) else {
             return effects;
         };
+        let before: Vec<(String, Stream, Option<Screen>)> = watched
+            .into_iter()
+            .map(|(key, stream)| {
+                let screen = room.shared_now(&key, stream).cloned();
+                (key, stream, screen)
+            })
+            .collect();
+        let welcome = matches!(event, RoomEvent::Connected(_));
         match event {
             RoomEvent::Connected(welcome) => {
                 room.connection = Connection::Online;
@@ -457,6 +542,7 @@ impl Model {
             }
             RoomEvent::Signal { .. } | RoomEvent::SignalFailed { .. } => {}
         }
+        room.hold_missing(before, welcome, Instant::now());
         effects
     }
 
@@ -512,15 +598,22 @@ impl Model {
     }
 
     /// Watches whose video is gone from the room (the sharer stopped it or
-    /// left): to stop. Someone's screen and camera end apart.
-    pub fn watches_without_screen(&self) -> Vec<u64> {
+    /// left): to stop. Someone's screen and camera end apart. A video the
+    /// room stopped showing while we watched it is held for [`STOP_GRACE`]
+    /// first, counted only while we are in touch with the room (away, we
+    /// cannot tell).
+    pub fn watches_without_screen(&self, now: Instant) -> Vec<u64> {
         self.watching
             .iter()
             .filter(|w| {
                 self.room(&w.room).is_none_or(|room| {
-                    room.presence
-                        .get(&w.key)
-                        .is_none_or(|p| shared(p, w.stream).is_none())
+                    if room.shared_now(&w.key, w.stream).is_some() {
+                        return false;
+                    }
+                    room.held.get(&w.stream_id()).is_none_or(|held| {
+                        room.connection == Connection::Online
+                            && now.saturating_duration_since(held.since) >= STOP_GRACE
+                    })
                 })
             })
             .map(|w| w.id)
@@ -530,7 +623,11 @@ impl Model {
     /// Forgets a watch (stopped or ended), with the focus or full screen on it.
     pub fn forget_watch(&mut self, id: u64) {
         if let Some(index) = self.watching.iter().position(|w| w.id == id) {
-            let watch = self.watching.remove(index).stream_id();
+            let removed = self.watching.remove(index);
+            let watch = removed.stream_id();
+            if let Some(room) = self.room_mut(&removed.room) {
+                room.held.remove(&watch);
+            }
             if self.focus.as_deref() == Some(watch.as_str()) {
                 self.focus = None;
             }
@@ -745,17 +842,90 @@ mod tests {
         m.fullscreen = Some("ana".into());
         assert!(m.watch_of("r1", "ana").is_some());
         // Ana is sharing: nothing to stop.
-        assert!(m.watches_without_screen().is_empty());
-        // She stops sharing: the watch goes, with the focus and full screen.
-        m.room_mut("r1")
-            .unwrap()
-            .presence
-            .get_mut("ana")
-            .unwrap()
-            .screen = None;
-        assert_eq!(m.watches_without_screen(), vec![7]);
+        assert!(m.watches_without_screen(Instant::now()).is_empty());
+        // The room says she stopped: her card stays for the grace, then the
+        // watch goes, with the focus and full screen.
+        m.apply("r1", RoomEvent::Presence(presence("ana", true, None)));
+        let start = Instant::now();
+        let room = m.room("r1").unwrap();
+        assert_eq!(room.live_screens().len(), 1, "held");
+        assert_eq!(room.live_streams()[0].id, "ana");
+        assert!(m.watches_without_screen(start).is_empty());
+        let late = start + STOP_GRACE;
+        assert_eq!(m.watches_without_screen(late), vec![7]);
         m.forget_watch(7);
         assert!(m.watching.is_empty() && m.focus.is_none() && m.fullscreen.is_none());
+        assert!(m.room("r1").unwrap().held.is_empty());
+        assert!(m.room("r1").unwrap().live_screens().is_empty());
+    }
+
+    #[test]
+    fn a_room_blink_keeps_the_watch() {
+        let mut m = model();
+        m.apply("r1", welcome("Sexta"));
+        m.watching.push(LocalWatch {
+            id: 7,
+            room: "r1".into(),
+            key: "ana".into(),
+            stream: Stream::Screen,
+            muted: false,
+            volume: 100,
+            floating: false,
+            metrics: false,
+        });
+        // Her link to the room drops (offline), comes back without the
+        // screen, then shares it again: what the room said in the friend's
+        // report, all within a couple of seconds.
+        let mut offline = presence("ana", false, None);
+        offline.online = false;
+        m.apply("r1", RoomEvent::Presence(offline));
+        m.apply("r1", RoomEvent::Presence(presence("ana", true, None)));
+        assert!(m.room("r1").unwrap().held.contains_key("ana"));
+        m.apply(
+            "r1",
+            RoomEvent::Presence(presence("ana", true, Some("Valorant"))),
+        );
+        assert!(m.room("r1").unwrap().held.is_empty());
+        let late = Instant::now() + STOP_GRACE * 2;
+        assert!(m.watches_without_screen(late).is_empty());
+        // Our own link drops: nothing stops while away, however long.
+        m.apply(
+            "r1",
+            RoomEvent::Disconnected {
+                reason: "test".into(),
+                retry_in: Duration::from_secs(1),
+            },
+        );
+        assert_eq!(m.room("r1").unwrap().live_screens().len(), 1, "held");
+        assert!(m.watches_without_screen(late).is_empty());
+        // Back, and she is still sharing: let go.
+        m.apply("r1", welcome("Sexta"));
+        assert!(m.room("r1").unwrap().held.is_empty());
+        // Back without her screen: the grace starts at the welcome.
+        m.apply(
+            "r1",
+            RoomEvent::Disconnected {
+                reason: "test".into(),
+                retry_in: Duration::from_secs(1),
+            },
+        );
+        let RoomEvent::Connected(mut back) = welcome("Sexta") else {
+            unreachable!()
+        };
+        back.presence.retain(|p| p.key != "ana");
+        let welcomed = Instant::now();
+        m.apply("r1", RoomEvent::Connected(back));
+        assert!(m.room("r1").unwrap().held["ana"].since >= welcomed);
+        assert_eq!(m.watches_without_screen(welcomed + STOP_GRACE * 2), vec![7]);
+        // Leaving the room ends the watch at once.
+        m.apply(
+            "r1",
+            RoomEvent::Ended {
+                reason: "(1000) bye".into(),
+            },
+        );
+        assert!(m.room("r1").is_none_or(|r| r.held.is_empty()));
+        assert_eq!(m.watches_without_screen(welcomed), vec![7]);
     }
 
     #[test]
@@ -805,12 +975,15 @@ mod tests {
         // The camera goes off: only its watch stops, the screen stays.
         both.camera = None;
         m.apply("r1", RoomEvent::Presence(both));
-        assert_eq!(m.watches_without_screen(), vec![2]);
+        let late = Instant::now() + STOP_GRACE;
+        assert_eq!(m.watches_without_screen(late), vec![2]);
         m.forget_watch(2);
         assert!(m.focus.is_none());
         assert_eq!(m.watching.len(), 1);
-        assert!(m.watches_without_screen().is_empty());
-        // A camera alone makes the room live too (the list, the badge).
+        assert!(m.watches_without_screen(Instant::now()).is_empty());
+        // A camera alone makes the room live too (the list, the badge); the
+        // screen, no longer watched, is not held.
+        m.forget_watch(1);
         let mut camera_only = presence("ana", true, None);
         camera_only.camera = Some(live[1].screen.clone());
         m.apply("r1", RoomEvent::Presence(camera_only));

@@ -429,11 +429,18 @@ impl RoomLink {
         std::thread::Builder::new()
             .name("room-watch".into())
             .spawn(move || {
-                for event in events {
-                    if matches!(event, RoomEvent::Ended { .. }) {
-                        break;
+                let mut grace = StopGrace::default();
+                loop {
+                    let event = match events.recv_timeout(Duration::from_millis(500)) {
+                        Ok(RoomEvent::Ended { .. }) | Err(RecvTimeoutError::Disconnected) => break,
+                        Ok(event) => Some(event),
+                        Err(RecvTimeoutError::Timeout) => None,
+                    };
+                    let now = Instant::now();
+                    if let Some(event) = &event {
+                        grace.observe(event, &host_key, stream, now);
                     }
-                    if host_stopped(&event, &host_key, stream) {
+                    if grace.expired(now) {
                         tracing::info!("the host stopped sharing");
                         gone.store(true, Ordering::Relaxed);
                         wake();
@@ -457,14 +464,54 @@ impl RoomLink {
     }
 }
 
-/// Whether `event` says the host stopped sharing `stream` or went offline.
-/// Only the room's presence decides: a goodbye from the host's key is not a
-/// sign, because a host in a room never sends one to its viewers, while the
-/// same person watching *our* screen does when they stop (both screens use
-/// the same key and stream, so that goodbye used to end our view of theirs).
-fn host_stopped(event: &RoomEvent, host_key: &PublicKey, stream: Stream) -> bool {
-    let host_code = host_key.to_string().replace('-', "");
-    matches!(event, RoomEvent::Presence(p) if p.key == host_code && (!p.online || !shares(p, stream)))
+/// How long a watched screen may be missing from the room before the view
+/// ends. The room's connections blink (Cloudflare restarts its WebSocket
+/// proxy and closes every socket at once; a reconnecting host is "online,
+/// not sharing" until it shares again), while the video goes straight
+/// between the PCs and does not blink with them. A host that stops on
+/// purpose ends the view at once with a message on the video connection;
+/// one that vanished ends it when the video connection drops.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Follows the room for one watched screen: when it went missing, and
+/// whether it stayed missing for [`STOP_GRACE`]. Only the room's presence
+/// counts: a goodbye from the host's key is no sign, because a host in a
+/// room never sends one to its viewers, while the same person watching
+/// *our* screen does when they stop (same key and stream).
+#[derive(Debug, Default)]
+pub struct StopGrace {
+    missing_since: Option<Instant>,
+}
+
+impl StopGrace {
+    pub fn observe(
+        &mut self,
+        event: &RoomEvent,
+        host_key: &PublicKey,
+        stream: Stream,
+        now: Instant,
+    ) {
+        let host_code = host_key.to_string().replace('-', "");
+        let sharing = match event {
+            RoomEvent::Presence(p) if p.key == host_code => p.online && shares(p, stream),
+            // Back in the room: what it says now.
+            RoomEvent::Connected(welcome) => welcome
+                .presence
+                .iter()
+                .any(|p| p.key == host_code && p.online && shares(p, stream)),
+            _ => return,
+        };
+        if sharing {
+            self.missing_since = None;
+        } else {
+            self.missing_since.get_or_insert(now);
+        }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        self.missing_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= STOP_GRACE)
+    }
 }
 
 /// Whether `presence` shows `stream` live.
@@ -495,35 +542,93 @@ mod tests {
         RoomEvent::Presence(serde_json::from_value(json).unwrap())
     }
 
+    /// `events` one after another at `start`, then whether the view ends
+    /// `after` later.
+    fn ends(events: &[RoomEvent], host: &PublicKey, stream: Stream, after: Duration) -> bool {
+        let start = Instant::now();
+        let mut grace = StopGrace::default();
+        for event in events {
+            grace.observe(event, host, stream, start);
+        }
+        grace.expired(start + after)
+    }
+
+    fn welcome(presence: Vec<RoomEvent>) -> RoomEvent {
+        let presence = presence
+            .into_iter()
+            .map(|e| match e {
+                RoomEvent::Presence(p) => p,
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        let json = serde_json::json!({
+            "room": { "name": "Sala" },
+            "you": { "key": "k", "name": "Eu", "role": "member", "joined_at": 1 },
+            "members": [],
+        });
+        let mut welcome: rooms::protocol::Welcome = serde_json::from_value(json).unwrap();
+        welcome.presence = presence;
+        RoomEvent::Connected(welcome)
+    }
+
     #[test]
-    fn the_room_decides_when_the_host_stopped() {
+    fn the_view_ends_only_after_the_screen_stays_missing() {
         let host = *Identity::generate().unwrap().public_key();
         let other = *Identity::generate().unwrap().public_key();
-        assert!(!host_stopped(
-            &presence(&host, true, true),
+        let long = STOP_GRACE;
+        let short = STOP_GRACE - Duration::from_secs(1);
+        let screen = Stream::Screen;
+        // Sharing: never.
+        assert!(!ends(&[presence(&host, true, true)], &host, screen, long));
+        // Stopped or offline: only after the grace.
+        for gone in [presence(&host, true, false), presence(&host, false, false)] {
+            assert!(!ends(std::slice::from_ref(&gone), &host, screen, short));
+            assert!(ends(&[gone], &host, screen, long));
+        }
+        // The room blinks: offline, online without the screen, sharing again.
+        let blink = [
+            presence(&host, false, false),
+            presence(&host, true, false),
+            presence(&host, true, true),
+        ];
+        assert!(!ends(&blink, &host, screen, long));
+        // Someone else's presence counts for nothing; the host's camera is
+        // not shared here.
+        assert!(!ends(
+            &[presence(&other, false, false)],
             &host,
-            Stream::Screen
+            screen,
+            long
         ));
-        assert!(host_stopped(
-            &presence(&host, true, false),
+        assert!(ends(
+            &[presence(&host, true, true)],
             &host,
-            Stream::Screen
+            Stream::Camera,
+            long
         ));
-        assert!(host_stopped(
-            &presence(&host, false, false),
+    }
+
+    #[test]
+    fn coming_back_to_the_room_reads_the_welcome() {
+        let host = *Identity::generate().unwrap().public_key();
+        let screen = Stream::Screen;
+        // Back before the host: missing until the host shares again.
+        assert!(ends(&[welcome(vec![])], &host, screen, STOP_GRACE));
+        assert!(!ends(
+            &[welcome(vec![]), presence(&host, true, true)],
             &host,
-            Stream::Screen
+            screen,
+            STOP_GRACE
         ));
-        // Someone else's presence, or the host's camera (none here).
-        assert!(!host_stopped(
-            &presence(&other, false, false),
+        // Back after it: still sharing, nothing to wait for.
+        assert!(!ends(
+            &[
+                presence(&host, false, false),
+                welcome(vec![presence(&host, true, true)])
+            ],
             &host,
-            Stream::Screen
-        ));
-        assert!(host_stopped(
-            &presence(&host, true, true),
-            &host,
-            Stream::Camera
+            screen,
+            STOP_GRACE
         ));
     }
 
@@ -541,6 +646,11 @@ mod tests {
             from: *host.public_key(),
             envelope: serde_json::to_string(&envelope).unwrap(),
         };
-        assert!(!host_stopped(&event, host.public_key(), Stream::Screen));
+        assert!(!ends(
+            &[event],
+            host.public_key(),
+            Stream::Screen,
+            STOP_GRACE
+        ));
     }
 }

@@ -1534,7 +1534,7 @@ impl App {
             self.redraw = self.redraw.max(FRAMES_AFTER_INPUT);
         }
         // A sharer stopped or left: stop watching them.
-        for id in self.model.watches_without_screen() {
+        for id in self.model.watches_without_screen(std::time::Instant::now()) {
             self.stop_watch(id);
             self.redraw = self.redraw.max(1);
         }
