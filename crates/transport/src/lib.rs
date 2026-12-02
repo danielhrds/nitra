@@ -11,6 +11,7 @@ pub mod gather;
 mod host;
 pub mod impair;
 pub mod interfaces;
+pub mod messages;
 pub mod net;
 pub mod stun;
 mod viewer;
@@ -18,6 +19,7 @@ mod viewer;
 use std::fmt;
 
 pub use host::{HostConfig, HostEvent, HostSession, PeerId, PeerStats};
+pub use messages::Lane;
 pub use viewer::{AudioPacket, Frame, ViewerEvent, ViewerSession};
 
 /// RTP media time units per second for video.

@@ -14,6 +14,7 @@ use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use crate::diagnosis::{Diagnosis, RemoteCandidates};
 use crate::gather::{self, Gathered, NetworkConfig};
 use crate::impair::{ImpairmentConfig, ImpairmentStats};
+use crate::messages::{Lane, Lanes, MAX_MESSAGE};
 use crate::net::{MAX_WAIT, NetSocket, Waker, Woke};
 use crate::{LinkStats, TransportError};
 
@@ -62,6 +63,7 @@ pub struct ViewerSession {
     path: Option<(SocketAddr, SocketAddr)>,
     stats: LinkStats,
     diagnosis: Diagnosis,
+    lanes: Lanes,
 }
 
 impl ViewerSession {
@@ -117,6 +119,7 @@ impl ViewerSession {
                 remote,
                 ..Diagnosis::default()
             },
+            lanes: Lanes::default(),
         };
         session.drain();
         Ok((session, answer.to_sdp_string()))
@@ -157,6 +160,9 @@ impl ViewerSession {
         let mut change = rtc.sdp_api();
         let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let audio_mid = change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        for lane in Lane::ALL {
+            change.add_channel_with_config(lane.config());
+        }
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| TransportError("no offer".into()))?;
@@ -173,6 +179,7 @@ impl ViewerSession {
             path: None,
             stats: LinkStats::default(),
             diagnosis: Diagnosis::default(),
+            lanes: Lanes::default(),
         };
         Ok((session, offer.to_sdp_string()))
     }
@@ -226,6 +233,30 @@ impl ViewerSession {
         sent
     }
 
+    /// Whether `lane` is open to the host (an older host has none).
+    pub fn has_lane(&self, lane: Lane) -> bool {
+        self.lanes.is_open(lane)
+    }
+
+    /// Sends a small message to the host on `lane`; false if the lane is not
+    /// open, the message is too large or the send buffer is full.
+    pub fn send_message(&mut self, lane: Lane, data: &[u8]) -> bool {
+        let Some(id) = self.lanes.id(lane).filter(|_| data.len() <= MAX_MESSAGE) else {
+            return false;
+        };
+        let sent = self
+            .rtc
+            .channel(id)
+            .is_some_and(|mut channel| channel.write(true, data).unwrap_or(false));
+        self.drain();
+        sent
+    }
+
+    /// The next message from the host, oldest first.
+    pub fn next_message(&mut self) -> Option<(Lane, Vec<u8>)> {
+        self.lanes.next()
+    }
+
     /// Runs the connection until there are events, the waker, or `deadline`.
     pub fn poll(&mut self, deadline: Instant) -> Result<(), TransportError> {
         loop {
@@ -234,7 +265,7 @@ impl ViewerSession {
                 self.rtc.handle_input(Input::Timeout(now))?;
                 self.drain();
             }
-            if !self.events.is_empty() {
+            if !self.events.is_empty() || self.lanes.has_received() {
                 return Ok(());
             }
             let next = self.timeout.min(deadline).min(now + MAX_WAIT);
@@ -263,7 +294,11 @@ impl ViewerSession {
             }
             // Hand events out as soon as there are any (a frame must not
             // wait for the deadline).
-            if Instant::now() >= deadline || !self.rtc.is_alive() || !self.events.is_empty() {
+            if Instant::now() >= deadline
+                || !self.rtc.is_alive()
+                || !self.events.is_empty()
+                || self.lanes.has_received()
+            {
                 return Ok(());
             }
         }
@@ -310,6 +345,9 @@ impl ViewerSession {
                             self.events.push_back(ViewerEvent::Disconnected);
                         }
                     }
+                    Event::ChannelOpen(id, label) => self.lanes.opened(id, &label),
+                    Event::ChannelClose(id) => self.lanes.closed(id),
+                    Event::ChannelData(data) => self.lanes.received(data.id, data.data),
                     Event::MediaAdded(added) => match added.kind {
                         MediaKind::Video => self.mid = self.mid.or(Some(added.mid)),
                         MediaKind::Audio => self.audio_mid = self.audio_mid.or(Some(added.mid)),

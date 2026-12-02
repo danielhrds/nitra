@@ -17,6 +17,7 @@ use crate::budget::{Decision, SendBudget};
 use crate::diagnosis::{Diagnosis, RemoteCandidates};
 use crate::gather::{self, Gathered, NetworkConfig};
 use crate::impair::{ImpairmentConfig, ImpairmentStats};
+use crate::messages::{Lane, Lanes, MAX_MESSAGE};
 use crate::net::{MAX_WAIT, NetSocket, Waker, Woke};
 use crate::{LinkStats, TransportError, rtc_config};
 
@@ -84,6 +85,7 @@ struct Peer {
     path: Option<(SocketAddr, SocketAddr)>,
     link: LinkStats,
     diagnosis: Diagnosis,
+    lanes: Lanes,
 }
 
 pub struct HostSession {
@@ -186,6 +188,9 @@ impl HostSession {
         let mut change = rtc.sdp_api();
         let video = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
         let audio = change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        for lane in Lane::ALL {
+            change.add_channel_with_config(lane.config());
+        }
         let (offer, pending) = change
             .apply()
             .ok_or_else(|| TransportError("no offer".into()))?;
@@ -246,10 +251,49 @@ impl HostSession {
             path: None,
             link: LinkStats::default(),
             diagnosis: Diagnosis::default(),
+            lanes: Lanes::default(),
         };
         drain(&mut peer, &self.socket, &mut self.events);
         self.peers.push(peer);
         id
+    }
+
+    /// Whether `lane` is open to viewer `id` (an older viewer has none).
+    pub fn has_lane(&self, id: PeerId, lane: Lane) -> bool {
+        self.peers
+            .iter()
+            .any(|p| p.id == id && p.lanes.is_open(lane))
+    }
+
+    /// Sends a small message to viewer `id` on `lane`; false if the lane is
+    /// not open, the message is too large or the send buffer is full.
+    pub fn send_message(&mut self, id: PeerId, lane: Lane, data: &[u8]) -> bool {
+        if data.len() > MAX_MESSAGE {
+            return false;
+        }
+        let Some(peer) = self.peers.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        let Some(channel) = peer.lanes.id(lane) else {
+            return false;
+        };
+        let sent = peer
+            .rtc
+            .channel(channel)
+            .is_some_and(|mut channel| channel.write(true, data).unwrap_or(false));
+        drain(peer, &self.socket, &mut self.events);
+        sent
+    }
+
+    /// The next message from any viewer.
+    pub fn next_message(&mut self) -> Option<(PeerId, Lane, Vec<u8>)> {
+        self.peers
+            .iter_mut()
+            .find_map(|p| p.lanes.next().map(|(lane, data)| (p.id, lane, data)))
+    }
+
+    fn has_messages(&self) -> bool {
+        self.peers.iter().any(|p| p.lanes.has_received())
     }
 
     /// Drops a viewer (it said goodbye, or it is gone).
@@ -352,7 +396,7 @@ impl HostSession {
                 }
             }
             self.forget_dead();
-            if !self.events.is_empty() {
+            if !self.events.is_empty() || self.has_messages() {
                 return Ok(());
             }
             let next = self
@@ -388,7 +432,7 @@ impl HostSession {
             }
             // Hand events out as soon as there are any (a frame must not
             // wait for the deadline).
-            if Instant::now() >= deadline || !self.events.is_empty() {
+            if Instant::now() >= deadline || !self.events.is_empty() || self.has_messages() {
                 return Ok(());
             }
         }
@@ -442,6 +486,9 @@ fn drain(peer: &mut Peer, socket: &NetSocket, events: &mut VecDeque<HostEvent>) 
                         peer.rtc.disconnect();
                     }
                 }
+                Event::ChannelOpen(id, label) => peer.lanes.opened(id, &label),
+                Event::ChannelClose(id) => peer.lanes.closed(id),
+                Event::ChannelData(data) => peer.lanes.received(data.id, data.data),
                 Event::MediaAdded(added) => match added.kind {
                     MediaKind::Video => peer.video_mid = Some(added.mid),
                     MediaKind::Audio => peer.audio_mid = Some(added.mid),
