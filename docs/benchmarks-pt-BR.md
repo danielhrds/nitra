@@ -239,6 +239,22 @@ Contra a 0.1.0-beta.2, compilada da sua tag e rodada alternadamente nos mesmos c
 
 Uma câmera entrega os quadros na memória, então cada quadro é copiado uma vez para a GPU e convertido lá (YUY2, NV12, RGB24 e RGB32), depois codificado como uma tela. O ritmo da própria câmera é respeitado: o limitador de taxa só afina uma câmera mais rápida que o pedido, porque os quadros que vêm pela rede (o Iriun) chegam em grupos que o limitador cortaria.
 
+### Cursores
+
+Quem transmite compartilha uma janela sintética 1080p60, os espectadores rodam em processos próprios, o mouse fica parado (posições repetidas uma vez por segundo), 5 rodadas por condição em ordem girando; a CPU das threads de cursor é lida thread a thread:
+
+| Condição | Threads de cursor, quem transmite | Threads de cursor, cada espectador | Do quadro renderizado ao decodificado, p50 / p95 |
+| --- | --- | --- | --- |
+| Antes dos cursores, 1 / 3 espectadores | — | — | 15,5 / 21,7 ms · 17,0 / 23,3 ms |
+| Desligados, 1 / 3 espectadores | nenhuma (nunca começam) | nenhuma | 13,4 / 21,7 ms · 17,0 / 24,4 ms |
+| O seu cursor, leve, 3 espectadores | 0,08% de um núcleo | nenhuma (dorme enquanto nada se move) | 15,9 / 24,7 ms |
+| Leve e cursores de quem assiste, 1 espectador | 0,28–0,54% | 0,21% | 14,5–16,2 / 21,0 ms |
+| Leve e cursores de quem assiste, 3 espectadores | 0,26% (0,016%) | 0,19% | 17,8 / 22,2 ms |
+
+Nenhum quadro foi perdido em nenhuma rodada, e a GPU de quem transmite ficou igual (3D 2,55%, motor de vídeo cerca de 9% com 3 espectadores). A CPU total de quem transmite não serve de guia aqui: as threads de vídeo (captura, codificação) oscilam sozinhas entre cerca de 6% e 12% de um núcleo, e em quatro baterias os cursores ficaram acima do "desligados" duas vezes e abaixo duas. O total de cada espectador ficou cerca de 1% de um núcleo maior com todos os cursores ligados em três baterias, dos quais cerca de 0,2% está nas threads de cursor; não separado do ruído.
+
+O cursor leve é desenhado por cada lado em janelinhas que deixam o clique passar e ficam fora de toda captura. As posições chegam no máximo 30 vezes por segundo e deslizam em velocidade constante até a próxima, andando junto com a composição da área de trabalho; uma primeira versão, que percorria metade da distância em passos fixos de 8 ms e, por um arredondamento, enviava só a cada dois tiques, engasgava visivelmente. Desenhado no vídeo, o cursor chega com o atraso do vídeo (25–30 ms até a tela neste teste).
+
 ### Servidor das salas
 
 | Medida | Resultado |

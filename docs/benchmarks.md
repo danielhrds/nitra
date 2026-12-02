@@ -239,6 +239,22 @@ Against 0.1.0-beta.2, built from its tag and run alternately in the same scenari
 
 A camera hands its frames over in memory, so each frame is copied to the GPU once and converted there (YUY2, NV12, RGB24 and RGB32), then encoded like a screen. A camera's own pacing is trusted: the frame-rate limiter only thins one faster than asked for, since frames that come over a network (the Iriun) arrive in bunches the limiter would cut.
 
+### Cursors
+
+A host sharing a synthetic 1080p60 window, viewers in their own processes, the mouse still (positions repeated once a second), 5 rounds per condition in a rotating order; the CPU of the cursor threads is read thread by thread:
+
+| Condition | Cursor threads, host | Cursor threads, each viewer | Render to decoded, p50 / p95 |
+| --- | --- | --- | --- |
+| Before cursors existed, 1 / 3 viewers | — | — | 15.5 / 21.7 ms · 17.0 / 23.3 ms |
+| Off, 1 / 3 viewers | none (never started) | none | 13.4 / 21.7 ms · 17.0 / 24.4 ms |
+| Your cursor, light, 3 viewers | 0.08% of one core | none (asleep while nothing moves) | 15.9 / 24.7 ms |
+| Light and viewers' cursors, 1 viewer | 0.28–0.54% | 0.21% | 14.5–16.2 / 21.0 ms |
+| Light and viewers' cursors, 3 viewers | 0.26% (0.016%) | 0.19% | 17.8 / 22.2 ms |
+
+No frame was lost in any run, and the host's GPU stayed the same (3D 2.55%, video engine about 9% with 3 viewers). The host's total CPU is no guide here: its video threads (capture, encode) move between about 6% and 12% of one core on their own, and across four batches the cursors came out above "off" twice and below twice. Each viewer's total was about 1% of one core higher with every cursor on in three batches, of which about 0.2% is in the cursor threads; not separated from noise.
+
+The light cursor is drawn by each side in tiny click-through windows left out of every capture. Positions arrive at most 30 times a second and glide at an even speed to the next one, stepping with the desktop's composition; a first version that halved the distance at fixed 8 ms steps, and sent on every other tick by a rounding slip, stuttered visibly. Drawn into the video instead, the cursor comes with the video's delay (25–30 ms to the screen in this test).
+
 ### Rooms server
 
 | Measure | Result |

@@ -16,6 +16,7 @@ Compartilhamento de tela com baixa latência para Windows, feito em Rust para po
 - **Clique num card para assistir**, ajuste o volume de cada tela (lembrado por pessoa) e deixe qualquer tela ou câmera assistida numa janelinha flutuante por cima de todas as outras, inclusive do jogo, para arrastar e redimensionar onde quiser.
 - **Transmita uma tela ou uma única janela**, com o som dela: uma janela transmite só o áudio do próprio app; uma tela inteira transmite o som do sistema sem o Discord, o nitra e os apps que você excluir. **Troque** para outra tela ou janela sem encerrar a transmissão: quem assiste continua conectado e a imagem muda em cerca de 0,2 s.
 - **Veja a sua própria transmissão**, como no OBS ou no Discord: uma prévia ao vivo opcional no seu card, desligada por padrão. O painel de transmitir pode ser escondido para dar mais espaço às telas.
+- **Cursores na tela transmitida.** O seu cursor chega a quem assiste com o formato real, enviado à parte do vídeo (leve, o padrão: chega antes da imagem), desenhado no vídeo ou escondido; um botão no seu card escolhe. Ligue os **cursores de quem assiste** durante a transmissão e o ponteiro de cada espectador aparece na sua tela e para os outros espectadores, com a cor e o nome dele, deslizando suave, no lugar certo em qualquer tamanho de janela e com barras pretas, e nunca sobre um jogo em tela cheia. Desligado, nada roda e nada é enviado.
 - **Predefinições de qualidade:** 720p60 a 6 Mbps (o padrão), 1080p60, 1080p30 (bom para filmes) e 1440p60, além de um 720p30 econômico a 2 Mbps para uploads lentos, com um ajuste avançado de taxa de bits. A imagem mantém as proporções quando a fonte muda de formato.
 - **Suave ou imediato:** cada espectador escolhe atraso mínimo, suave (uma espera de até dois quadros) ou automático, que espera só o quanto a rede precisa.
 - **Prévias cifradas** de cada tela ao vivo para quem está na sala e não está assistindo.
@@ -68,6 +69,7 @@ As medições abaixo são da RX 7600; as outras placas foram testadas por usuár
 - **Sem servidor de relay:** quando um NAT restrito ou um firewall bloqueia a conexão direta dos dois lados, a transmissão não começa; o app diz qual lado é a causa provável. O `nat-probe.exe` (neste repositório) testa uma rede em cerca de 25 segundos e diz se uma conexão direta é provável, sem guardar o endereço IP público.
 - **Muita perda de pacotes:** com 5–10% de perda, os keyframes em 1080p podem perder pacotes que não são recuperados, e a imagem pode congelar por alguns segundos (veja [Rede](docs/benchmarks-pt-BR.md#rede)).
 - **A janela flutuante** fica acima das outras janelas, mas um jogo em tela cheia exclusiva a cobre (um limite do Windows); tela cheia sem bordas funciona.
+- **O seu cursor "na imagem"** depende do Windows Graphics Capture; num monitor que só o Desktop Duplication captura, ele não é desenhado (o cursor leve continua funcionando).
 - Ainda sem teste de estresse em sessões de várias horas ou em centenas de ciclos de iniciar e parar.
 
 ## Como funciona
@@ -115,6 +117,7 @@ Os diagramas são desenhados com o Excalidraw; as fontes estão em [`docs/flow`]
 - **Dear ImGui** para a interface em vez do GPUI: dorme quando nada muda (0% de CPU contra 1,2%, que acordava cerca de 650 vezes por segundo), abre duas vezes mais rápido e não tem custo mensurável no jogo, enquanto o GPUI custava 4% do 1% low.
 - **Ponto a ponto, 1–3 espectadores,** sem servidor de mídia e sem relay: nada para pagar ou manter além do Worker gratuito.
 - **Sem codificador por software como reserva:** ele pesaria na CPU e passaria pixels pela memória enquanto o jogo roda.
+- **Cursores como mensagens, não pixels:** as posições vão ao lado do vídeo em canais de dados do WebRTC (no máximo 30 por segundo) e cada lado as desenha sobre a sua imagem, com 0,1–0,5% de um núcleo e cerca de 30 ms à frente da imagem; desenhado no vídeo, cada movimento é um quadro novo para codificar.
 
 ## Desempenho desde o projeto
 
@@ -157,6 +160,7 @@ Medido num Ryzen 7 5800XT com uma RX 7600 (CPU como parcela de um núcleo e, ent
 | O app em repouso, numa sala ou na bandeja | 0% de CPU, 24 MB no Gerenciador de Tarefas |
 | Assistindo a uma tela 720p60 | +9 MB no Gerenciador de Tarefas; um espectador sozinho usa 50 MB de memória de vídeo |
 | Transmitindo uma câmera | 1,5% de um núcleo (0,09%) |
+| Cursores ligados (o seu e os de quem assiste) | 0,1–0,5% de um núcleo (0,03%); latência e quadros iguais; desligados, nada roda |
 | 2–5% de perda de pacotes | corrigidos sem keyframe nem congelamento |
 
 Todos os números, com o método e as alternativas com que foram comparados, estão na [**página de benchmarks**](docs/benchmarks-pt-BR.md).

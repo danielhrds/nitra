@@ -16,6 +16,7 @@ Low-latency screen sharing for Windows, built in Rust for a few friends at a tim
 - **Click a card to watch it**, set each screen's volume (remembered per person), and float any watched screen or camera in a small window above every other, game included, to drag and resize anywhere.
 - **Share a screen or a single window**, with its own sound: a window shares only its app's audio; a whole screen shares the system sound minus Discord, nitra and any app you exclude. **Switch** to another screen or window without ending the share: viewers stay connected and the picture changes in about 0.2 s.
 - **See your own share**, as in OBS or Discord: an optional live preview on your card, off by default. The share panel can be hidden to give the screens more room.
+- **Cursors on the shared screen.** Your own cursor reaches viewers with its real shape, sent apart from the video (light, the default: it arrives before the picture), drawn into the video, or hidden; a button on your card picks. Turn on **viewers' cursors** while sharing and each viewer's pointer shows on your screen and to the other viewers, in its own color and with its name, gliding smoothly, placed right across window sizes and black bars, and never over a full-screen game. Off, nothing runs and nothing is sent.
 - **Quality presets:** 720p60 at 6 Mbps (the default), 1080p60, 1080p30 (good for movies) and 1440p60, plus an economy 720p30 at 2 Mbps for slow uploads, with an advanced bitrate setting. The picture keeps its proportions when the source changes shape.
 - **Smooth or immediate:** each viewer chooses minimum delay, smooth (a hold of up to two frames) or automatic, which holds only as much as the network needs.
 - **Encrypted previews** of each live screen for people in the room who are not watching.
@@ -68,6 +69,7 @@ The measurements below come from the RX 7600; the other cards were tested by bet
 - **No relay server:** when strict NAT or a firewall blocks a direct connection on both sides, watching does not start; the app tells you which side is the likely cause. `nat-probe.exe` (in this repository) checks a network in about 25 seconds and reports whether a direct connection is likely, without saving the public IP address.
 - **Heavy packet loss:** at 5–10% loss, 1080p keyframes can lose packets that are not recovered, and the picture may freeze for a few seconds (see [Network](docs/benchmarks.md#network)).
 - **The floating window** stays above other windows, but a game in exclusive full screen covers it (a Windows limit); borderless full screen is fine.
+- **Your cursor "in the picture"** needs Windows Graphics Capture; on a monitor only Desktop Duplication can capture, it is not drawn (the light cursor still works).
 - Not yet stress-tested over multi-hour sessions or hundreds of start/stop cycles.
 
 ## How it works
@@ -115,6 +117,7 @@ The diagrams are drawn with Excalidraw; their sources are in [`docs/flow`](docs/
 - **Dear ImGui** for the interface over GPUI: it sleeps when nothing changes (0% CPU against 1.2%, which woke about 650 times a second), opens twice as fast and has no measurable cost in the game, while GPUI cost 4% of the 1% low.
 - **Peer to peer, 1–3 viewers,** with no media server and no relay: nothing to pay for or run besides the free Worker.
 - **No software encoder fallback:** it would load the CPU and send frame pixels through memory while the game runs.
+- **Cursors as messages, not pixels:** positions travel beside the video on WebRTC data channels (at most 30 a second) and each side draws them over its picture, at 0.1–0.5% of one core and about 30 ms ahead of the picture; drawn into the video, every movement is a new frame to encode.
 
 ## Performance design
 
@@ -157,6 +160,7 @@ Measured on a Ryzen 7 5800XT with an RX 7600 (CPU as a share of one core, and of
 | The app idle, in a room or in the tray | 0% CPU, 24 MB in Task Manager |
 | Watching a 720p60 screen | +9 MB in Task Manager; a viewer on its own uses 50 MB of video memory |
 | Sharing a camera | 1.5% of one core (0.09%) |
+| Cursors on (yours and the viewers') | 0.1–0.5% of one core (0.03%); latency and frames unchanged; off, nothing runs |
 | 2–5% packet loss | repaired without a keyframe or a freeze |
 
 Every number, with its method and the alternatives it was measured against, is in [**the benchmarks page**](docs/benchmarks.md).
