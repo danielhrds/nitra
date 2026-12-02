@@ -417,36 +417,30 @@ fn next(events: &Receiver<RoomEvent>, deadline: Instant) -> Result<RoomEvent, Bo
 }
 
 impl RoomLink {
-    /// A thread that sets `gone` (and wakes the viewer) when the host says
-    /// goodbye, stops sharing or goes offline.
+    /// A thread that sets `gone` (and wakes the viewer) when the room says
+    /// the host stopped sharing or went offline.
     pub fn watch_host(
         &mut self,
         gone: Arc<AtomicBool>,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<JoinHandle<()>> {
         let events = self.events.take().expect("watched once");
-        let identity = Arc::clone(&self.identity);
         let (host_key, stream) = (self.host_key, self.stream);
-        let host_code = host_key.to_string().replace('-', "");
-        std::thread::Builder::new().name("room-watch".into()).spawn(move || {
-            let mut verifier = Verifier::new(*identity.public_key(), Trust::Keys(vec![host_key]));
-            for event in events {
-                let ended = match event {
-                    RoomEvent::Signal { from, envelope } if from == host_key => {
-                        matches!(open(&mut verifier, &from, &envelope), Ok(o) if matches!(o.message, Message::Bye { stream: theirs, .. } if theirs == stream))
+        std::thread::Builder::new()
+            .name("room-watch".into())
+            .spawn(move || {
+                for event in events {
+                    if matches!(event, RoomEvent::Ended { .. }) {
+                        break;
                     }
-                    RoomEvent::Presence(p) if p.key == host_code => !p.online || !shares(&p, stream),
-                    RoomEvent::Ended { .. } => break,
-                    _ => false,
-                };
-                if ended {
-                    tracing::info!("the host stopped sharing");
-                    gone.store(true, Ordering::Relaxed);
-                    wake();
-                    break;
+                    if host_stopped(&event, &host_key, stream) {
+                        tracing::info!("the host stopped sharing");
+                        gone.store(true, Ordering::Relaxed);
+                        wake();
+                        break;
+                    }
                 }
-            }
-        })
+            })
     }
 
     /// Says goodbye to the host (unless it left) and leaves the room
@@ -463,10 +457,90 @@ impl RoomLink {
     }
 }
 
+/// Whether `event` says the host stopped sharing `stream` or went offline.
+/// Only the room's presence decides: a goodbye from the host's key is not a
+/// sign, because a host in a room never sends one to its viewers, while the
+/// same person watching *our* screen does when they stop (both screens use
+/// the same key and stream, so that goodbye used to end our view of theirs).
+fn host_stopped(event: &RoomEvent, host_key: &PublicKey, stream: Stream) -> bool {
+    let host_code = host_key.to_string().replace('-', "");
+    matches!(event, RoomEvent::Presence(p) if p.key == host_code && (!p.online || !shares(p, stream)))
+}
+
 /// Whether `presence` shows `stream` live.
 fn shares(presence: &rooms::Presence, stream: Stream) -> bool {
     match stream {
         Stream::Screen => presence.screen.is_some(),
         Stream::Camera => presence.camera.is_some(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presence(key: &PublicKey, online: bool, screen: bool) -> RoomEvent {
+        let screen = screen.then(|| {
+            serde_json::json!({
+                "kind": "desktop", "name": "Monitor 1",
+                "width": 1920, "height": 1080, "fps": 60, "started_at": 1
+            })
+        });
+        let json = serde_json::json!({
+            "key": key.to_string().replace('-', ""),
+            "online": online,
+            "entered": online,
+            "screen": screen,
+        });
+        RoomEvent::Presence(serde_json::from_value(json).unwrap())
+    }
+
+    #[test]
+    fn the_room_decides_when_the_host_stopped() {
+        let host = *Identity::generate().unwrap().public_key();
+        let other = *Identity::generate().unwrap().public_key();
+        assert!(!host_stopped(
+            &presence(&host, true, true),
+            &host,
+            Stream::Screen
+        ));
+        assert!(host_stopped(
+            &presence(&host, true, false),
+            &host,
+            Stream::Screen
+        ));
+        assert!(host_stopped(
+            &presence(&host, false, false),
+            &host,
+            Stream::Screen
+        ));
+        // Someone else's presence, or the host's camera (none here).
+        assert!(!host_stopped(
+            &presence(&other, false, false),
+            &host,
+            Stream::Screen
+        ));
+        assert!(host_stopped(
+            &presence(&host, true, true),
+            &host,
+            Stream::Camera
+        ));
+    }
+
+    #[test]
+    fn a_goodbye_from_the_host_key_does_not_end_the_view() {
+        // The host watching our screen and stopping sends this goodbye.
+        let host = Identity::generate().unwrap();
+        let viewer = *Identity::generate().unwrap().public_key();
+        let bye = Message::Bye {
+            reason: "no direct connection".into(),
+            stream: Stream::Screen,
+        };
+        let (envelope, _) = signed::seal(&host, &viewer, bye, None, signed::now()).unwrap();
+        let event = RoomEvent::Signal {
+            from: *host.public_key(),
+            envelope: serde_json::to_string(&envelope).unwrap(),
+        };
+        assert!(!host_stopped(&event, host.public_key(), Stream::Screen));
     }
 }
