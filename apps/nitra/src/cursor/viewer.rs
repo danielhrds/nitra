@@ -14,7 +14,7 @@ use transport::net::Waker;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, IsChild, IsIconic, IsWindowVisible, WindowFromPoint,
+    GetClientRect, GetCursorPos, IsIconic, IsWindowVisible,
 };
 
 use super::overlay::{Overlay, Target};
@@ -194,9 +194,22 @@ impl Hub {
         let Some(overlay) = &self.overlay else {
             return;
         };
-        let target = self
-            .placement()
-            .map(|(picture, video)| Target::Video { picture, video });
+        let target = self.placement().map(|(picture, video)| {
+            // The sharer's cursor shrinks with the picture (its pixels are
+            // the stream's, about the sharer's screen's).
+            let stream_width = self.view.lock().unwrap().map_or(0, |(_, size)| size.0);
+            let shown = f64::from(picture.right - picture.left);
+            let zoom = if stream_width > 0 {
+                shown / f64::from(stream_width)
+            } else {
+                1.0
+            };
+            Target::Video {
+                picture,
+                video,
+                zoom,
+            }
+        });
         overlay.show(target, self.cursors.clone());
     }
 
@@ -262,10 +275,71 @@ impl Hub {
 
 /// Whether `at` is on the video window (not on something covering it).
 fn over(video: isize, at: POINT) -> bool {
-    let video = HWND(video as *mut _);
-    // SAFETY: queries only; our cursor windows are transparent to it.
-    unsafe {
-        let under = WindowFromPoint(at);
-        !under.is_invalid() && (under == video || IsChild(video, under).as_bool())
+    super::overlay::on_video(video, at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::UpdateWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_CHILD,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    /// The app embeds the video as a disabled child (its clicks go to the
+    /// app), and a disabled window is skipped by `WindowFromPoint`: a point
+    /// on it must still count as over the video. Own windows only (a small
+    /// topmost one, gone at the end); needs a desktop.
+    #[test]
+    #[ignore = "creates windows on the desktop"]
+    fn a_disabled_embedded_video_still_counts() {
+        // SAFETY: plain window calls on windows this test creates and destroys.
+        unsafe {
+            let app = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("BUTTON"),
+                w!("nitra cursor test"),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                100,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let video = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE,
+                50,
+                40,
+                200,
+                120,
+                Some(app),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(app, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(app);
+            let middle = POINT { x: 250, y: 200 };
+            let outside = POINT { x: 110, y: 110 };
+            let enabled = over(video.0 as isize, middle);
+            let _ = EnableWindow(video, false);
+            let disabled = over(video.0 as isize, middle);
+            let beside = over(video.0 as isize, outside);
+            let _ = DestroyWindow(app);
+            assert!(enabled, "enabled video");
+            assert!(disabled, "disabled video");
+            assert!(!beside, "beside the video, on the app");
+        }
     }
 }

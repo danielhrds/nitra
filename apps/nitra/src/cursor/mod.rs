@@ -166,6 +166,54 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
+/// A shrunk cursor picture is never smaller than this share of its size
+/// (it must stay visible over a small video).
+pub const MIN_ZOOM: f64 = 0.4;
+
+impl Image {
+    /// This picture at `zoom` of its size (kept within `MIN_ZOOM..=1`:
+    /// never larger than the sharer's), each pixel the average of those it
+    /// covers (right for premultiplied alpha), the hotspot moved with it.
+    pub fn shrunk(&self, zoom: f64) -> Image {
+        let zoom = zoom.clamp(MIN_ZOOM, 1.0);
+        let (w, h) = (usize::from(self.width), usize::from(self.height));
+        let side = |v: usize| ((v as f64 * zoom).round() as usize).clamp(1, v);
+        let (tw, th) = (side(w), side(h));
+        if (tw, th) == (w, h) {
+            return self.clone();
+        }
+        let mut pixels = vec![0; tw * th * 4];
+        for ty in 0..th {
+            let (y0, y1) = (ty * h / th, ((ty + 1) * h).div_ceil(th));
+            for tx in 0..tw {
+                let (x0, x1) = (tx * w / tw, ((tx + 1) * w).div_ceil(tw));
+                let mut sum = [0u32; 4];
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let p = &self.pixels[(y * w + x) * 4..][..4];
+                        for (s, &v) in sum.iter_mut().zip(p) {
+                            *s += u32::from(v);
+                        }
+                    }
+                }
+                let count = ((y1 - y0) * (x1 - x0)) as u32;
+                let out = &mut pixels[(ty * tw + tx) * 4..][..4];
+                for (o, s) in out.iter_mut().zip(sum) {
+                    *o = ((s + count / 2) / count) as u8;
+                }
+            }
+        }
+        let at = |v: u16, from: usize, to: usize| ((usize::from(v) * to / from).min(to - 1)) as u16;
+        Image {
+            id: self.id,
+            hotspot: (at(self.hotspot.0, w, tw), at(self.hotspot.1, h, th)),
+            width: tw as u16,
+            height: th as u16,
+            pixels,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     Pointer(Point),
@@ -424,6 +472,36 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn cursor_pictures_shrink_with_the_video() {
+        // 4x4: the left half white (opaque), the right half clear.
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            pixels.extend_from_slice(&[255; 8]);
+            pixels.extend_from_slice(&[0; 8]);
+        }
+        let image = Image {
+            id: 5,
+            hotspot: (3, 2),
+            width: 4,
+            height: 4,
+            pixels,
+        };
+        let half = image.shrunk(0.5);
+        assert_eq!((half.width, half.height, half.id), (2, 2, 5));
+        assert_eq!(half.hotspot, (1, 1));
+        assert_eq!(half.pixels, [[255; 4], [0; 4], [255; 4], [0; 4]].concat());
+        // Never larger, never below MIN_ZOOM.
+        assert_eq!(image.shrunk(1.7), image);
+        assert_eq!(image.shrunk(0.01).width, 2);
+        // An odd size: pixels averaged over what each covers.
+        let three = image.shrunk(0.75);
+        assert_eq!((three.width, three.height), (3, 3));
+        assert_eq!(&three.pixels[..4], &[255; 4]);
+        assert_eq!(&three.pixels[4..8], &[128; 4]);
+        assert_eq!(&three.pixels[8..12], &[0; 4]);
     }
 
     #[test]

@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
     CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CALCRECT, DT_NOPREFIX, DT_SINGLELINE,
     DeleteDC, DeleteObject, DrawTextW, FW_SEMIBOLD, FillRect, GetDC, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    PS_SOLID, Polygon, ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -28,17 +29,17 @@ use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT,
-    GetAncestor, IsChild, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-    PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_NULL, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WindowFromPoint,
+    CS_HREDRAW, CWP_SKIPINVISIBLE, ChildWindowFromPointEx, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor, IsChild, MSG, MsgWaitForMultipleObjects,
+    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE,
+    WINDOW_EX_STYLE, WM_NULL, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
-use super::{Image, Shown, color};
+use super::{Image, MIN_ZOOM, Shown, color};
 
 /// Where cursors go.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,8 +55,13 @@ pub enum Target {
     /// A viewer's video: `picture` is the picture inside the video window
     /// `video` (screen pixels); a cursor shows only where that window is
     /// visible, and its windows stay above the app's window, not above
-    /// other apps.
-    Video { picture: RECT, video: isize },
+    /// other apps. `zoom` is how much the picture is shrunk on screen (the
+    /// sharer's cursor picture shrinks with it).
+    Video {
+        picture: RECT,
+        video: isize,
+        zoom: f64,
+    },
 }
 
 enum Command {
@@ -156,6 +162,8 @@ struct CursorWindow {
     /// What it shows: its picture id and name (drawn again if they change).
     image: u32,
     name: Option<String>,
+    /// The size its picture was drawn at (see [`Target::Video`]).
+    zoom: f64,
     /// The pixel of the window that points.
     hotspot: (i32, i32),
     /// Where the hotspot is and where it is going (screen pixels).
@@ -303,8 +311,13 @@ impl State {
         let Some(target) = target else {
             return;
         };
-        let picture = match target {
-            Target::Desktop { picture, .. } | Target::Video { picture, .. } => picture,
+        let (picture, zoom) = match target {
+            Target::Desktop { picture, .. } => (picture, 1.0),
+            // Whole steps of MIN_ZOOM..=1 only: a window being resized does
+            // not draw the cursor again at every pixel.
+            Target::Video { picture, zoom, .. } => {
+                (picture, (zoom.clamp(MIN_ZOOM, 1.0) * 20.0).round() / 20.0)
+            }
         };
         for cursor in cursors {
             let (x, y) = cursor.point.at(picture);
@@ -315,10 +328,15 @@ impl State {
             let look_changed = self
                 .windows
                 .get(&cursor.slot)
-                .is_none_or(|w| w.image != cursor.image || w.name != name);
+                .is_none_or(|w| w.image != cursor.image || w.name != name || w.zoom != zoom);
             if look_changed {
-                let image = self.images.iter().find(|i| i.id == cursor.image);
-                let Some(drawn) = draw(cursor.slot, image, name.as_deref(), self.scale) else {
+                let image = self
+                    .images
+                    .iter()
+                    .find(|i| i.id == cursor.image)
+                    .map(|i| i.shrunk(zoom));
+                let Some(drawn) = draw(cursor.slot, image.as_ref(), name.as_deref(), self.scale)
+                else {
                     continue;
                 };
                 let window = match self.windows.remove(&cursor.slot) {
@@ -328,6 +346,7 @@ impl State {
                             hwnd,
                             image: 0,
                             name: None,
+                            zoom: 1.0,
                             hotspot: (0, 0),
                             at: (x, y),
                             to: (x, y),
@@ -342,6 +361,7 @@ impl State {
                 let window = CursorWindow {
                     image: cursor.image,
                     name: name.clone(),
+                    zoom,
                     hotspot: drawn.hotspot,
                     ..window
                 };
@@ -431,11 +451,37 @@ fn shows_at(target: Target, x: f64, y: f64) -> bool {
             // SAFETY: queries only.
             unsafe { GetAncestor(under, GA_ROOT) }.0 as isize == window
         }
-        Target::Video { video, .. } => {
-            let video = HWND(video as *mut _);
-            // SAFETY: queries only.
-            under == video || unsafe { IsChild(video, under) }.as_bool()
+        Target::Video { video, .. } => on_video(video, point),
+    }
+}
+
+/// Whether the screen point `at` is on the video window `video` (nothing
+/// covers it there). `WindowFromPoint` passes over a disabled window, and
+/// the app embeds the video as a disabled child (its clicks go to the app):
+/// landing on the window that holds it, the video is looked for among that
+/// window's children, disabled ones included. A floating video is enabled
+/// and found directly.
+pub(super) fn on_video(video: isize, at: POINT) -> bool {
+    let video = HWND(video as *mut _);
+    // SAFETY: queries only, on any window handles (a stale one gives null or
+    // false); our cursor windows are transparent to them.
+    unsafe {
+        let under = WindowFromPoint(at);
+        if under.is_invalid() {
+            return false;
         }
+        if under == video || IsChild(video, under).as_bool() {
+            return true;
+        }
+        if !IsChild(under, video).as_bool() {
+            return false;
+        }
+        let mut client = at;
+        if !ScreenToClient(under, &mut client).as_bool() {
+            return false;
+        }
+        let child = ChildWindowFromPointEx(under, client, CWP_SKIPINVISIBLE);
+        child == video || IsChild(video, child).as_bool()
     }
 }
 
