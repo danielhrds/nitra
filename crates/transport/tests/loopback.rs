@@ -280,3 +280,47 @@ fn the_host_can_make_the_offer_instead() {
         }
     }
 }
+
+/// The lanes open on a lossy network too: the open handshake of the live
+/// lane (never retransmitted) must still be delivered (RFC 8832 sends it
+/// reliably). 20% of what the viewer receives is lost, over many seeds; a lane may
+/// take a few retransmission timeouts (~3 s, doubling) but must open.
+#[test]
+fn lanes_open_despite_loss() {
+    use transport::Lane;
+    use transport::impair::ImpairmentConfig;
+    let mut failed = Vec::new();
+    for seed in 0..6 {
+        let mut host = host();
+        let (mut viewer, peer) = connect(&mut host);
+        viewer.set_impairment(Some(ImpairmentConfig {
+            loss: 0.2,
+            seed,
+            ..ImpairmentConfig::default()
+        }));
+        let mut pair = Pair { host, viewer };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let lanes = |pair: &Pair| {
+            [
+                pair.viewer.has_lane(Lane::Live),
+                pair.viewer.has_lane(Lane::Reliable),
+                pair.host.has_lane(peer, Lane::Live),
+                pair.host.has_lane(peer, Lane::Reliable),
+            ]
+        };
+        while lanes(&pair) != [true; 4] && Instant::now() < deadline {
+            step(&mut pair.host, &mut pair.viewer);
+            while pair.host.next_event().is_some() {}
+            while pair.viewer.next_event().is_some() {}
+        }
+        let open = lanes(&pair);
+        if open != [true; 4] {
+            failed.push((seed, open));
+        }
+    }
+    // [viewer live, viewer reliable, host live, host reliable]
+    assert!(
+        failed.is_empty(),
+        "lanes not open (seed, lanes): {failed:?}"
+    );
+}
