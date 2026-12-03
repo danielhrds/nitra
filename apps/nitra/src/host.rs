@@ -866,6 +866,7 @@ fn follow_cursors(
             )
             .inspect_err(|error| tracing::warn!(%error, "no cursors"))
             .ok();
+            tracing::info!(own = ?control.own(), started = cursors.is_some(), "cursor thread");
             peers.clear();
         }
         (false, true) => {
@@ -889,6 +890,7 @@ fn follow_cursors(
                 && session.has_lane(peer, transport::Lane::Reliable)
             {
                 peers.insert(peer);
+                tracing::info!(peer = peer.0, "cursors: viewer joined");
                 hub.send(CursorInput::Joined {
                     peer,
                     name: name.clone(),

@@ -1229,6 +1229,7 @@ fn network(
                 continue;
             }
             if cursors.is_none() {
+                tracing::info!("cursors: first message from the host");
                 cursors =
                     ViewerCursors::start(Arc::clone(view), cursor_out.clone(), session.waker())
                         .inspect_err(|error| tracing::warn!(%error, "no cursors"))

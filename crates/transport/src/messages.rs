@@ -70,19 +70,23 @@ pub(crate) struct Lanes {
 impl Lanes {
     /// A data channel opened: one of ours if its label says so.
     pub fn opened(&mut self, id: ChannelId, label: &str) {
-        match Lane::of_label(label) {
+        let lane = Lane::of_label(label);
+        match lane {
             Some(Lane::Live) => self.live = Some(id),
             Some(Lane::Reliable) => self.reliable = Some(id),
             None => {}
         }
+        tracing::info!(?lane, "message lane open");
     }
 
     pub fn closed(&mut self, id: ChannelId) {
         if self.live == Some(id) {
             self.live = None;
+            tracing::info!(lane = ?Lane::Live, "message lane closed");
         }
         if self.reliable == Some(id) {
             self.reliable = None;
+            tracing::info!(lane = ?Lane::Reliable, "message lane closed");
         }
     }
 
