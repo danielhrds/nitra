@@ -326,13 +326,9 @@ impl HostSession {
     }
 
     /// Sends one access unit (Annex B) to every connected viewer whose
-    /// budget allows it. `rtp_time` is its media time at 90 kHz.
-    pub fn send_frame(
-        &mut self,
-        data: &[u8],
-        rtp_time: u64,
-        keyframe: bool,
-    ) -> Result<(), TransportError> {
+    /// budget allows it. `rtp_time` is its media time at 90 kHz. A viewer
+    /// whose connection refuses it is disconnected; the others go on.
+    pub fn send_frame(&mut self, data: &[u8], rtp_time: u64, keyframe: bool) {
         let now = Instant::now();
         let data: std::sync::Arc<[u8]> = data.into();
         for peer in &mut self.peers {
@@ -353,18 +349,20 @@ impl HostSession {
             let Some(pt) = writer.payload_params().next().map(|p| p.pt()) else {
                 continue;
             };
-            writer.write(pt, now, MediaTime::from_90khz(rtp_time), data.clone())?;
-            peer.frames_sent += 1;
+            let time = MediaTime::from_90khz(rtp_time);
+            match writer.write(pt, now, time, data.clone()) {
+                Ok(()) => peer.frames_sent += 1,
+                Err(error) => fail(peer, &error),
+            }
             drain(peer, &self.socket, &mut self.events);
         }
-        Ok(())
     }
 
     /// Sends one Opus packet (20 ms) to every connected viewer that accepted
     /// audio. `rtp_time` is its media time at 48 kHz, on the same clock as
     /// the video's (so viewers can line them up). Audio is not subject to
     /// the video budget: it is small and must not stop when video skips.
-    pub fn send_audio(&mut self, data: &[u8], rtp_time: u64) -> Result<(), TransportError> {
+    pub fn send_audio(&mut self, data: &[u8], rtp_time: u64) {
         let now = Instant::now();
         let data: std::sync::Arc<[u8]> = data.into();
         for peer in &mut self.peers {
@@ -378,10 +376,11 @@ impl HostSession {
                 continue;
             };
             let time = MediaTime::new(rtp_time, Frequency::FORTY_EIGHT_KHZ);
-            writer.write(pt, now, time, data.clone())?;
+            if let Err(error) = writer.write(pt, now, time, data.clone()) {
+                fail(peer, &error);
+            }
             drain(peer, &self.socket, &mut self.events);
         }
-        Ok(())
     }
 
     /// Runs the connections until there are events, the waker, or `deadline`:
@@ -391,7 +390,10 @@ impl HostSession {
             let now = Instant::now();
             for peer in &mut self.peers {
                 if peer.timeout <= now {
-                    peer.rtc.handle_input(Input::Timeout(now))?;
+                    // One viewer's failure costs that viewer, not the share.
+                    if let Err(error) = peer.rtc.handle_input(Input::Timeout(now)) {
+                        fail(peer, &error);
+                    }
                     drain(peer, &self.socket, &mut self.events);
                 }
             }
@@ -454,14 +456,20 @@ impl HostSession {
     }
 }
 
+/// One viewer's connection failed: it alone is disconnected (`forget_dead`
+/// then reports it), so the share goes on for the others.
+fn fail(peer: &mut Peer, error: &str0m::RtcError) {
+    tracing::warn!(peer = peer.id.0, %error, "peer failed; disconnecting");
+    peer.rtc.disconnect();
+}
+
 /// Drains one `Rtc` to its next timeout (str0m's single-mutation rule).
 fn drain(peer: &mut Peer, socket: &NetSocket, events: &mut VecDeque<HostEvent>) {
     loop {
         let output = match peer.rtc.poll_output() {
             Ok(output) => output,
             Err(error) => {
-                tracing::warn!(peer = peer.id.0, %error, "peer failed; disconnecting");
-                peer.rtc.disconnect();
+                fail(peer, &error);
                 return;
             }
         };

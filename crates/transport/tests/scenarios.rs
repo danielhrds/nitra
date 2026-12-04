@@ -207,8 +207,7 @@ impl Sender {
                 }
                 let rtp_time = self.index * VIDEO_CLOCK_HZ / FPS;
                 self.host
-                    .send_frame(&unit(self.index, keyframe), rtp_time, keyframe)
-                    .unwrap();
+                    .send_frame(&unit(self.index, keyframe), rtp_time, keyframe);
                 self.index += 1;
                 sent += 1;
                 next += period;

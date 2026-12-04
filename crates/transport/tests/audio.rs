@@ -82,13 +82,11 @@ fn stream(
                 &access_unit(video),
                 video * VIDEO_CLOCK_HZ / FPS,
                 is_keyframe(video),
-            )
-            .unwrap();
+            );
             video += 1;
         }
         while Duration::from_millis(audio * 20) <= elapsed {
-            host.send_audio(&packet(audio), audio * AUDIO_CLOCK_HZ / 50)
-                .unwrap();
+            host.send_audio(&packet(audio), audio * AUDIO_CLOCK_HZ / 50);
             audio += 1;
         }
         host.poll(Instant::now() + Duration::from_millis(2))

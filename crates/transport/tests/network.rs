@@ -57,8 +57,7 @@ fn host_and_viewer_connect_over_the_lan_addresses() {
                 &access_unit(index),
                 index * VIDEO_CLOCK_HZ / FPS,
                 is_keyframe(index),
-            )
-            .unwrap();
+            );
             index += 1;
             next += Duration::from_nanos(1_000_000_000 / FPS);
         }

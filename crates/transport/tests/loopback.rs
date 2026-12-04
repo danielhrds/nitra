@@ -52,13 +52,11 @@ fn stream(pair: &mut Pair, first: u64, count: u64) -> Vec<u64> {
     let finish = Instant::now() + period * count as u32 + Duration::from_millis(500);
     while Instant::now() < finish {
         if index < end && Instant::now() >= next {
-            pair.host
-                .send_frame(
-                    &access_unit(index),
-                    index * VIDEO_CLOCK_HZ / FPS,
-                    is_keyframe(index),
-                )
-                .unwrap();
+            pair.host.send_frame(
+                &access_unit(index),
+                index * VIDEO_CLOCK_HZ / FPS,
+                is_keyframe(index),
+            );
             index += 1;
             next += period;
         }
@@ -212,8 +210,7 @@ fn a_frame_ends_the_viewer_poll_right_away() {
     stream(&mut pair, 0, 5);
     while pair.viewer.next_event().is_some() {}
     pair.host
-        .send_frame(&access_unit(1), VIDEO_CLOCK_HZ / FPS, false)
-        .unwrap();
+        .send_frame(&access_unit(1), VIDEO_CLOCK_HZ / FPS, false);
     let started = Instant::now();
     let mut got = false;
     while !got && started.elapsed() < Duration::from_secs(1) {
@@ -267,8 +264,7 @@ fn the_host_can_make_the_offer_instead() {
             "audio {audio}, keyframe {keyframe_asked}"
         );
         pair.host
-            .send_audio(&[0xF8, 0xFF, 0xFE], sent * transport::AUDIO_CLOCK_HZ / 50)
-            .unwrap();
+            .send_audio(&[0xF8, 0xFF, 0xFE], sent * transport::AUDIO_CLOCK_HZ / 50);
         sent += 1;
         let _ = pair.viewer.request_keyframe();
         step(&mut pair.host, &mut pair.viewer);

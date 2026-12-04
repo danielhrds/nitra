@@ -94,13 +94,11 @@ impl Room {
         let period = Duration::from_nanos(1_000_000_000 / FPS);
         let mut next = Instant::now();
         for index in range {
-            self.host
-                .send_frame(
-                    &access_unit(index),
-                    index * VIDEO_CLOCK_HZ / FPS,
-                    is_keyframe(index),
-                )
-                .unwrap();
+            self.host.send_frame(
+                &access_unit(index),
+                index * VIDEO_CLOCK_HZ / FPS,
+                is_keyframe(index),
+            );
             next += period;
             while Instant::now() < next {
                 self.step(next);

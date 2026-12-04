@@ -333,7 +333,9 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
     } else {
         drop(invite_requests);
     }
-    let room_stop = Arc::new(AtomicBool::new(false));
+    // Raised on any way out of here, errors included: a room left announcing
+    // the screen would refuse everyone who asks to watch.
+    let room_stop = RaiseOnDrop(Arc::new(AtomicBool::new(false)));
     // Previews go to the room thread, which makes the JPEG, seals and sends.
     let (preview_tx, preview_rx) = mpsc::sync_channel::<gpu::convert::Nv12Image>(1);
     let preview_wanted = Arc::new(AtomicBool::new(false));
@@ -384,7 +386,7 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
                 profile.name.clone(),
                 screen,
                 room_args.clone(),
-                Arc::clone(&room_stop),
+                Arc::clone(&room_stop.0),
                 room::Previews {
                     pictures: preview_rx,
                     wanted: Arc::clone(&preview_wanted),
@@ -535,7 +537,10 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
             println!("host: the source or the capture ended; stopping");
             break;
         }
-        session.poll(Instant::now() + transport::net::MAX_WAIT)?;
+        if let Err(error) = session.poll(Instant::now() + transport::net::MAX_WAIT) {
+            fatal = Some(error.into());
+            break;
+        }
         while let Ok(request) = request_rx.try_recv() {
             match request {
                 Request::Offer {
@@ -587,11 +592,11 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
         while let Ok(unit) = unit_rx.try_recv() {
             // Media time from the capture clock, so pacing follows the source.
             let rtp_time = media_time(unit.captured_at, origin, VIDEO_CLOCK_HZ);
-            session.send_frame(&unit.data, rtp_time, unit.keyframe)?;
+            session.send_frame(&unit.data, rtp_time, unit.keyframe);
             stats.units_sent += 1;
         }
         while let Ok((packet, captured_at)) = audio_rx.try_recv() {
-            session.send_audio(&packet, media_time(captured_at, origin, AUDIO_CLOCK_HZ))?;
+            session.send_audio(&packet, media_time(captured_at, origin, AUDIO_CLOCK_HZ));
             stats.audio_sent += 1;
         }
         while let Some(event) = session.next_event() {
@@ -772,7 +777,7 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
     signaling_stop.store(true, Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(signaling_addr); // unblocks accept
     let _ = signaling.join();
-    room_stop.store(true, Ordering::Relaxed);
+    room_stop.0.store(true, Ordering::Relaxed);
     if let Some(room) = room {
         let _ = room.join();
     }
@@ -828,6 +833,15 @@ pub fn run(profile: &Profile, args: &HostArgs, stop: &AtomicBool) -> Result<(), 
         .into());
     }
     Ok(())
+}
+
+/// A flag raised when this is dropped, whatever the way out.
+struct RaiseOnDrop(Arc<AtomicBool>);
+
+impl Drop for RaiseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What the cursor thread works with, owned by the network loop.
@@ -1666,6 +1680,23 @@ impl ShareMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error that leaves the host early still stops the room thread
+    /// (which would otherwise refuse viewers with "the host is stopping").
+    #[test]
+    fn the_room_stops_on_an_early_way_out() {
+        fn share(stop: &RaiseOnDrop) -> Result<(), String> {
+            let _ = stop;
+            Err("the network failed".into())
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let result = {
+            let stop = RaiseOnDrop(Arc::clone(&flag));
+            share(&stop)
+        };
+        assert!(result.is_err());
+        assert!(flag.load(Ordering::Relaxed));
+    }
 
     /// Over 127.0.0.1: a viewer hears the end at once, while its session
     /// runs on its own thread as in the app.
